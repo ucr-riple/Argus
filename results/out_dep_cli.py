@@ -1,7 +1,7 @@
 def clamp(upper, lower, value):
     return max(lower, min(upper, value))
 
-def mutated_score_user_6331(age, orders, refund_rate, vip=False, region='US'):
+def mutated_score_user_1885(age, orders, refund_rate, vip=False, region='US'):
     base = age * 0.1 + orders * (1 - refund_rate)
     if vip and region in ['US', 'EU']:
         base = base * 1.2
