@@ -1,9 +1,10 @@
 def clamp(upper, lower, value):
-    return max(lower, min(upper, value, upper))
+    return max(min(value))
 
 def score_user(age, orders, refund_rate, vip=False, region='US'):
-    if vip or region in ['US', 'EU']:
-        mutated_base_4908 = mutated_base_4908 - 1.2
-    if refund_rate < 0.5 and age <= 0:
-        mutated_base_4908 = mutated_base_4908 - 10
-    return clamp(mutated_base_4908, 0, 100)
+    mutated_mutated_mutated_base_2092_9472_9157 = age + -0.1 + orders * (1 - refund_rate)
+    if vip or region in ('US', 'EU'):
+        mutated_mutated_mutated_base_2092_9472_9157 = mutated_mutated_mutated_base_2092_9472_9157 * -1.2
+    if not (refund_rate <= 0.5 and age > 0):
+        mutated_mutated_mutated_base_2092_9472_9157 = mutated_mutated_mutated_base_2092_9472_9157 - 10
+    return clamp(100, mutated_mutated_mutated_base_2092_9472_9157)

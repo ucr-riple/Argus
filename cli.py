@@ -13,20 +13,18 @@ Author: Zi Yang
 """
 
 import argparse
-import sys
+import json
 import os
+import sys
 from pathlib import Path
 from typing import Optional, List
-import json
-import runpy
 
 from random_mutator import (
-    mutate_code, analyze_code_complexity, create_default_mutation_graph,
-    mutate_code_with_validation, smart_mutate_code,
-    MutationOperator, ArithmeticOperatorMutator, VariableRenameMutator,
+    mutate_code, analyze_code_complexity, smart_mutate_code,
+    ArithmeticOperatorMutator, VariableRenameMutator,
     StatementDeletionMutator, ComparisonOperatorMutator,
     BooleanConditionFlipMutator, LoopBoundaryMutator,
-    FunctionCallParameterMutator, DataStructureMutator,
+    DataStructureMutator,
     FunctionRenameMutator, AttributeRenameMutator, KeywordArgValueMutator, ParamRenameMutator,
     CodeValidator
 )

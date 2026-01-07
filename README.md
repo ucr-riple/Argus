@@ -244,3 +244,33 @@ python Code-Mutation-Engine/Code-Mutation-Engine/cli.py mutate Code-Mutation-Eng
 - Enhancement: if the operator is DataStructureMutator and the target node is a literal assigned to `Assign.value`, inspect `Assign.targets` to detect left-hand-side hits (e.g., `nums = [...]`) and treat them as dependency affinity hits
 - Fallback rule: when no operators hit dependencies, fall back to the original set to ensure progress
 - Boundaries and limitations: no complex data-flow across functions; no resolution of cross-file call bindings; attribute renaming attempts only consistent rewrites in clearly resolvable same-file scopes
+
+## Demo Walk CLI (Controllable / Explainable / Reproducible)
+
+For presentation-style demos with explicit walk modes and rich exports, use the dedicated demo CLI:
+
+```bash
+# 1) Random walk (baseline)
+python codemutationengine/codemutationengine/demo_walk_cli.py \
+  --input codemutationengine/codemutationengine/sample_input.py \
+  --walk random --policy random --steps 5 --seed 123
+
+# 2) Coverage-guided walk
+python codemutationengine/codemutationengine/demo_walk_cli.py \
+  --input codemutationengine/codemutationengine/sample_input.py \
+  --walk guided --policy coverage --steps 5 --seed 123
+
+# 3) Composite guided walk (coverage + semantic + dependency priority)
+python codemutationengine/codemutationengine/demo_walk_cli.py \
+  --input codemutationengine/codemutationengine/sample_input.py \
+  --walk guided --policy composite --target-api score_user \
+  --steps 5 --seed 123
+```
+
+Each run writes a timestamped directory under `outputs/<policy>/` with:
+
+- `mutated.py` – mutated artifact
+- `manifest.json` – seed/strategy/coverage-hash/path manifest
+- `explain.json` – per-step ExplainEvent export (scores + top-5 candidates)
+- `graph.json` and `graph.html` – AST graph with the mutation path highlighted
+- `run_manifest.txt` – exact command line for reproducibility

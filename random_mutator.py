@@ -1,17 +1,19 @@
+
 """
 Python Random Code Mutation Engine
 
-This module provides a lightweight Python code mutation system that generates mutants by applying small changes to source code. It is intended for validating test effectiveness and studying program robustness.
+This module provides a lightweight Python mutation system that generates mutants by applying
+small edits to source code. It is useful for validating test effectiveness and studying
+program robustness.
 
-Key features:
+Main features:
 - Abstract mutation operator interface
 - Multiple mutation operations (operator replacement, variable renaming, statement deletion, etc.)
 - Random traversal engine
-- Reproducible random seed control
-- CLI and API support
+- Reproducible execution via random seed control
+- Dual usage modes: CLI and API
 
 Author: Zi Yang
-Version: 1.0.0
 """
 
 import ast
@@ -26,79 +28,163 @@ from enum import Enum
 from contextlib import redirect_stderr, redirect_stdout
 
 
-# Default Python runtime implicit globals (whitelist; avoid false positives in semantic validation)
-DEFAULT_PY_GLOBALS = {"__name__", "__file__", "__package__", "__doc__", "__builtins__", "__spec__"}
+# Default implicit Python runtime globals (whitelist to avoid false positives in semantic checks).
+# Includes common typing/dataclasses symbols so strict semantic validation does not incorrectly
+# report undefined names when imports are absent.
+DEFAULT_PY_GLOBALS = {
+    "__name__", "__file__", "__package__", "__doc__", "__builtins__", "__spec__",
+    # ---- typing / dataclasses sentinels (annotation/decorator only; safe to ignore in strict checks) ----
+    # bare decorator / helper
+    "dataclass", "field",
+    # common typing aliases
+    "Optional", "Tuple", "List", "Dict", "Set", "Any", "Type", "Union",
+    "Literal", "Annotated", "Callable", "Iterable", "Protocol", "TypedDict",
+    # qualified-module fallbacks & common aliases
+    "typing", "dataclasses", "t", "dc"
+}
 
 class MutationContext:
-    """Mutation context used to carry state during a mutation session."""
-    
+    """Mutation context used to carry state during mutation execution."""
+
     def __init__(self, seed: Optional[int] = None):
         self.random = random.Random(seed)
         self.applied_mutations = []
         self.mutation_count = 0
         self.seed = seed
-        self.coverage_info = {}  # Coverage information
-        self.semantic_info = {}  # Semantic information
-        # Dependency-guided priority strategy (user-defined dependency identifiers injected via CLI/API)
+        self.coverage_info = {}   # coverage information
+        self.semantic_info = {}   # semantic information
+        # Dependency-guided priority signals (user-provided dependency identifiers from CLI/API)
         self.priority_dependencies: Set[str] = set()
-    
+
     def record_mutation(self, operator_name: str, node_info: str, line_number: Optional[int] = None):
         """Record an applied mutation.
-        
+
         Args:
             operator_name: Mutation operator name
-            node_info: Description of the target node
-            line_number: Line number where the mutation occurred
+            node_info: Human-readable node/mutation description
+            line_number: Source line number where the mutation happened
         """
         mutation_record = {
             'operator': operator_name,
             'node': node_info,
             'step': self.mutation_count
         }
-        
+
         if line_number is not None:
             mutation_record['line'] = line_number
-            
+
         self.applied_mutations.append(mutation_record)
         self.mutation_count += 1
+
+    # === Scheduler hooks ===
+    def _touch_op_stat(self, name: str) -> Dict[str, Any]:
+        stat = self._op_stats.get(name)
+        if stat is None:
+            stat = {"success": 0, "fail": 0}
+            self._op_stats[name] = stat
+        return stat
+
+    def record_failure(self, operator_name: str):
+        """Record a failed attempt of an operator (no mutation applied)."""
+        st = self._touch_op_stat(operator_name)
+        st["fail"] += 1
+
+    def _record_success_for_scheduler(self, operator_name: str):
+        """Update scheduler-facing counters whenever a mutation is successfully recorded."""
+        st = self._touch_op_stat(operator_name)
+        st["success"] += 1
+        # update consecutive streak
+        if self._last_op == operator_name:
+            self._last_streak += 1
+        else:
+            self._last_op = operator_name
+            self._last_streak = 1
 
 
 class MutationOperator(ABC):
     """Abstract base class for mutation operators.
-    
-    All mutation operators should inherit from this class and implement apply().
+
+    All mutation operators should inherit from this class and implement `apply`.
     """
-    
+
+    # ===== Sentinel/skip helpers (centralized) =====
+    @staticmethod
+    def _is_dunder(s: Optional[str]) -> bool:
+        try:
+            return isinstance(s, str) and len(s) >= 4 and s.startswith("__") and s.endswith("__")
+        except Exception:
+            return False
+
+    @staticmethod
+    def _is_const_main(node: ast.AST) -> bool:
+        return isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value == "__main__"
+
+    @staticmethod
+    def _is_name_dunder_name(node: ast.AST) -> bool:
+        return isinstance(node, ast.Name) and node.id == "__name__"
+
+    @staticmethod
+    def _is_entrypoint_compare(node: ast.AST) -> bool:
+        # Matches: __name__ == "__main__" (or !=), and also the reversed order
+        if not isinstance(node, ast.Compare) or len(getattr(node, "comparators", [])) != 1:
+            return False
+        left = node.left
+        right = node.comparators[0]
+        pair_ok = (
+            (MutationOperator._is_name_dunder_name(left) and MutationOperator._is_const_main(right)) or
+            (MutationOperator._is_name_dunder_name(right) and MutationOperator._is_const_main(left))
+        )
+        if not pair_ok:
+            return False
+        # Treat any comparator (Eq/NotEq) as an entrypoint guard
+        return True
+
+    @staticmethod
+    def is_entrypoint_guard(node: ast.AST) -> bool:
+        """Return True if the node (or its subtree) contains an entrypoint sentinel like: __name__ == "__main__"."""
+        try:
+            for n in ast.walk(node):
+                if MutationOperator._is_entrypoint_compare(n):
+                    return True
+            return False
+        except Exception:
+            return False
+
+    @staticmethod
+    def should_skip_node(node: ast.AST) -> bool:
+        """Centralized 'do-not-mutate' hook. Extend this when more sentinels are added."""
+        return MutationOperator.is_entrypoint_guard(node)
+
     def __init__(self, name: str, weight: float = 1.0):
         self.name = name
         self.weight = weight
-    
+
     @abstractmethod
     def apply(self, tree: ast.AST, ctx: MutationContext) -> bool:
-        """Apply the mutation operation.
-        
+        """Apply a mutation.
+
         Args:
-            tree: AST tree
+            tree: The AST to mutate
             ctx: Mutation context
-            
+
         Returns:
-            bool: Whether the mutation was successfully applied
-        """
-        pass
-    
-    @abstractmethod
-    def can_apply(self, tree: ast.AST) -> bool:
-        """Check whether this mutation operator can be applied.
-        
-        Args:
-            tree: AST tree
-            
-        Returns:
-            bool: Whether it can be applied
+            bool: Whether a mutation was successfully applied
         """
         pass
 
-    # ===== Unified dependency matching helpers =====
+    @abstractmethod
+    def can_apply(self, tree: ast.AST) -> bool:
+        """Check whether this operator can be applied.
+
+        Args:
+            tree: The AST to inspect
+
+        Returns:
+            bool: Whether the operator has at least one valid target
+        """
+        pass
+
+    # ===== Unified dependency-hit helper =====
     @staticmethod
     def _normalize_dep(s: Optional[str]) -> str:
         try:
@@ -108,11 +194,12 @@ class MutationOperator(ABC):
 
     @staticmethod
     def match_dependencies(node: ast.AST, dependencies: Set[str]) -> bool:
-        """Determine whether the given AST node matches the dependency set.
-        Covered identifier types:
+        """Return True if the given AST node matches any identifier in `dependencies`.
+
+        Supported identifiers:
           - Name.id, FunctionDef.name, ClassDef.name, arg.arg, keyword.arg
           - Attribute.attr
-          - alias.name (import alias, if present)
+          - alias.name (import alias), with dotted-name segment matching
         """
         if not dependencies:
             return False
@@ -135,7 +222,7 @@ class MutationOperator(ABC):
                 name = MutationOperator._normalize_dep(getattr(node, 'name', ''))
                 if name in deps:
                     return True
-                # alias.name may contain dots; match by splitting into parts
+                # alias.name may contain dots; match each segment too
                 parts = [p.strip() for p in name.split('.') if p.strip()]
                 if any(p in deps for p in parts):
                     return True
@@ -149,7 +236,8 @@ class MutationOperator(ABC):
                 for kw in getattr(node, 'keywords', []) or []:
                     if isinstance(kw, ast.keyword) and MutationOperator._normalize_dep(getattr(kw, 'arg', '')) in deps:
                         return True
-            # Walk subtree to improve coverage
+
+            # Subtree scan for better hit coverage
             for n in ast.walk(node):
                 if isinstance(n, ast.Name) and MutationOperator._normalize_dep(n.id) in deps:
                     return True
@@ -165,8 +253,8 @@ class MutationOperator(ABC):
 
 
 class ArithmeticOperatorMutator(MutationOperator):
-    """Mutation operator that replaces arithmetic operators."""
-    
+    """Arithmetic operator replacement mutator."""
+
     # Arithmetic operator mapping table
     OPERATOR_MAP = {
         ast.Add: [ast.Sub, ast.Mult, ast.Div],
@@ -177,71 +265,71 @@ class ArithmeticOperatorMutator(MutationOperator):
         ast.Pow: [ast.Mult, ast.Div],
         ast.FloorDiv: [ast.Div, ast.Mult]
     }
-    
+
     def __init__(self):
         super().__init__("ArithmeticOperatorMutator")
         self.target_nodes = []
-    
+
     def can_apply(self, tree: ast.AST) -> bool:
-        """Check whether arithmetic operators exist that can be mutated."""
+        """Check if there are arithmetic operators that can be mutated."""
         self.target_nodes = []
         for node in ast.walk(tree):
             if isinstance(node, ast.BinOp) and type(node.op) in self.OPERATOR_MAP:
                 self.target_nodes.append(node)
         return len(self.target_nodes) > 0
-    
+
     def apply(self, tree: ast.AST, ctx: MutationContext) -> bool:
-        """Replace an arithmetic operator."""
+        """Replace one arithmetic operator with another."""
         if not self.can_apply(tree):
             return False
-        
-        # Randomly pick a target node
+
+        # Randomly select a target node
         target_node = ctx.random.choice(self.target_nodes)
         old_op = type(target_node.op)
-        
+
         # Randomly select a replacement operator
         new_op_class = ctx.random.choice(self.OPERATOR_MAP[old_op])
         target_node.op = new_op_class()
-        
+
         # Record mutation
         ctx.record_mutation(
             self.name,
-            f"Line {getattr(target_node, 'lineno', 'unknown')}: Replace arithmetic operator {old_op.__name__} -> {new_op_class.__name__}",
+            f"Line {getattr(target_node, 'lineno', 'unknown')}: Arithmetic Operator Replacement {old_op.__name__} -> {new_op_class.__name__}",
             getattr(target_node, 'lineno', None)
         )
-        
+
         return True
 
 
 class VariableRenameMutator(MutationOperator):
-    """Variable renaming mutator (function-scope consistency).
-    
-    Goal: consistently rename a selected local variable within a single function scope, including:
+    """Variable rename mutator (scope-consistent version).
+
+    Goal: Within a single function scope, consistently rename a selected "local variable", including:
     - Function parameters (posonlyargs/args/kwonlyargs/vararg/kwarg)
-    - All ast.Name references (Load/Store/Del) within that function body
-    - Store targets produced by for/with/assignments
-    
+    - All ast.Name references in that function (Load/Store/Del)
+    - Store targets produced by for/with/assignments, etc.
+
     Constraints:
     - Do not enter nested function/class/lambda scopes
     - Do not rename attribute names (obj.attr)
-    - Exclude symbols declared with global/nonlocal
-    - Do not rename across different functions
+    - Exclude symbols declared as global/nonlocal
+    - Do not rename across functions
     """
-    
+
     def __init__(self):
         super().__init__("VariableRenameMutator")
         # Candidates: [(func_node, var_name)]
         self.candidates: List[Tuple[ast.AST, str]] = []
-    
-    # ============== Internal utilities ==============
+
+    # ============== Internal helpers ==============
     @staticmethod
     def _iter_func_nodes(tree: ast.AST) -> List[ast.AST]:
         return [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
-    
+
     @staticmethod
     def _skip_nested(node: ast.AST) -> bool:
         return isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda))
-    
+
     @staticmethod
     def _collect_global_nonlocal(func: ast.AST) -> Tuple[Set[str], Set[str]]:
         g, nl = set(), set()
@@ -251,10 +339,10 @@ class VariableRenameMutator(MutationOperator):
             elif isinstance(n, ast.Nonlocal):
                 nl.update(n.names)
         return g, nl
-    
+
     @staticmethod
     def _iter_nodes_in_function(func: ast.AST):
-        # Traverse only the function body; skip nested functions/classes/lambdas
+        # Traverse only this function body; skip nested function/class/lambda scopes.
         stack = list(getattr(func, 'body', []))
         while stack:
             n = stack.pop()
@@ -262,24 +350,24 @@ class VariableRenameMutator(MutationOperator):
             if not VariableRenameMutator._skip_nested(n):
                 for child in ast.iter_child_nodes(n):
                     stack.append(child)
-    
+
     @staticmethod
     def _collect_locals_in_function(func: ast.AST) -> Set[str]:
-        """Collect only local variable identifiers (Store/Del) inside the function body; exclude parameters."""
+        """Collect local identifiers (Store/Del) within the function body only (excluding parameters)."""
         locals_: Set[str] = set()
         for n in VariableRenameMutator._iter_nodes_in_function(func):
             if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
                 locals_.add(n.id)
         return locals_
-    
+
     def can_apply(self, tree: ast.AST) -> bool:
-        """Check whether there are local variables inside functions that can be renamed."""
+        """Check whether there are local variables within functions that can be renamed."""
         self.candidates = []
         func_nodes = self._iter_func_nodes(tree)
         for fn in func_nodes:
             globals_, nonlocals_ = self._collect_global_nonlocal(fn)
             locals_ = self._collect_locals_in_function(fn)
-            # Filter out builtins and global/nonlocal
+            # Filter out built-ins and global/nonlocal symbols
             for name in locals_:
                 if name.startswith('__'):
                     continue
@@ -289,7 +377,7 @@ class VariableRenameMutator(MutationOperator):
                     continue
                 self.candidates.append((fn, name))
         return len(self.candidates) > 0
-    
+
     class FunctionScopeRenamer(ast.NodeTransformer):
         """Transformer that performs consistent renaming within a specific function scope."""
         def __init__(self, target_func: ast.AST, old: str, new: str, globals_: Set[str], nonlocals_: Set[str]):
@@ -299,7 +387,7 @@ class VariableRenameMutator(MutationOperator):
             self.globals_ = set(globals_)
             self.nonlocals_ = set(nonlocals_)
             self.first_renamed_lineno: Optional[int] = None
-        
+
         # Skip nested scopes
         def visit_ClassDef(self, node: ast.ClassDef):
             return node
@@ -310,7 +398,6 @@ class VariableRenameMutator(MutationOperator):
                 return node
             # Rename parameters
             self._rename_args(node.args)
-            # Continue visiting the function body (visit_* already skips nested items)
             node.body = [self.visit(stmt) for stmt in node.body]
             return node
         def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef):
@@ -319,7 +406,7 @@ class VariableRenameMutator(MutationOperator):
             self._rename_args(node.args)
             node.body = [self.visit(stmt) for stmt in node.body]
             return node
-        
+
         def _rename_args(self, args: ast.arguments):
             def rename_arg(a: ast.arg):
                 if a and a.arg == self.old and self.old not in self.globals_ and self.old not in self.nonlocals_:
@@ -334,65 +421,72 @@ class VariableRenameMutator(MutationOperator):
                 rename_arg(args.vararg)
             if getattr(args, 'kwarg', None):
                 rename_arg(args.kwarg)
-        
+
         def visit_Global(self, node: ast.Global):
-            # Track so we skip these names
+            # Track globals so we don't rename them
             self.globals_.update(node.names)
             return node
-        
+
         def visit_Nonlocal(self, node: ast.Nonlocal):
             self.nonlocals_.update(node.names)
             return node
-        
+
         def visit_Name(self, node: ast.Name):
             if node.id == self.old and self.old not in self.globals_ and self.old not in self.nonlocals_:
                 node.id = self.new
                 if self.first_renamed_lineno is None and hasattr(node, 'lineno'):
                     self.first_renamed_lineno = node.lineno
             return node
-    
+
     class CallKeywordSync(ast.NodeTransformer):
         """Synchronize keyword arguments in calls within the same file.
-        When a target function parameter is renamed from old -> new, all keyword calls to that function in the same module will update keyword.arg from old to new.
-        - Only handles keyword arguments; positional arguments are unchanged.
-        - Matches direct function calls (ast.Name) and safe attribute calls (ast.Attribute.attr equals the function name).
-        - Does not cross files; does not attempt to resolve complex aliases or module bindings.
+
+        When a target function's parameter is renamed from old -> new, update keyword arguments
+        in calls within the same module so keyword.arg changes from old to new.
+
+        - Only updates keyword arguments; positional arguments stay unchanged.
+        - Matches direct calls by function name (ast.Name) and safe attribute calls where
+          Attribute.attr equals the function name.
+        - Single-file scope only; does not resolve complex aliasing or cross-module bindings.
         """
         def __init__(self, func_name: str, old_kw: str, new_kw: str):
             self.func_name = func_name
             self.old_kw = old_kw
             self.new_kw = new_kw
             self.updated_lines: List[int] = []
-        
+
         def visit_Call(self, node: ast.Call):
             try:
                 is_target = False
                 if isinstance(node.func, ast.Name) and node.func.id == self.func_name:
                     is_target = True
                 elif isinstance(node.func, ast.Attribute) and getattr(node.func, 'attr', None) == self.func_name:
-                    # Attribute call may refer to a symbol within the same file or a method on another object; for safety, allow but only rename the keyword name without altering semantics
+                    # Could be a method call; still safe to update keyword name only
                     is_target = True
-                
+
                 if is_target and getattr(node, 'keywords', None):
                     for kw in node.keywords:
-                        # Note: kw.arg is None for **kwargs; skip those
+                        # kw.arg == None means **kwargs; skip
                         if kw.arg == self.old_kw:
                             kw.arg = self.new_kw
                             if hasattr(node, 'lineno') and isinstance(node.lineno, int):
                                 self.updated_lines.append(node.lineno)
-                
-                # Continue visiting
+
                 self.generic_visit(node)
                 return node
             except Exception:
                 return node
-    
+
     def apply(self, tree: ast.AST, ctx: MutationContext) -> bool:
-        """Perform pure variable identifier renaming within a single function scope (excluding parameter renaming and call keyword sync)."""
+        """Perform a "pure identifier rename" within a single function scope.
+
+        Note: This variant renames local variable identifiers within the chosen function.
+        It does not rename function parameters and does not synchronize call keywords.
+        """
         if not self.can_apply(tree):
             return False
 
-        # Coverage priority: if coverage info exists, prefer candidates whose function bodies contain executed lines
+        # Coverage-first: if coverage info exists, prefer candidates whose function contains executed lines.
         coverage_lines: Set[int] = set()
         try:
             if hasattr(ctx, 'coverage_info') and ctx.coverage_info:
@@ -400,7 +494,8 @@ class VariableRenameMutator(MutationOperator):
         except Exception:
             coverage_lines = set()
 
-        # Dependency priority: when ctx.priority_dependencies is non-empty, prefer candidates where variable name or function name matches dependencies
+        # Dependency-guided priority: if ctx.priority_dependencies is non-empty, prefer candidates whose
+        # variable name or function name matches the dependency identifiers.
         deps: Set[str] = set()
         try:
             if hasattr(ctx, 'priority_dependencies') and ctx.priority_dependencies:
@@ -441,7 +536,7 @@ class VariableRenameMutator(MutationOperator):
         target_func, old_name = choose_from(preferred_candidates or candidates)
         new_name = f"mutated_{old_name}_{ctx.random.randint(1000, 9999)}"
 
-        # Rename the variable identifier only within the function scope (do not modify parameters)
+        # Rename identifier within the function scope only (does not modify parameters).
         globals_, nonlocals_ = self._collect_global_nonlocal(target_func)
 
         class FunctionVarRenamer(ast.NodeTransformer):
@@ -478,27 +573,34 @@ class VariableRenameMutator(MutationOperator):
         renamer = FunctionVarRenamer(target_func, old_name, new_name, globals_, nonlocals_)
         renamer.visit(target_func)
 
-        # Record mutation (without call keyword sync info)
+        # Record mutation (does not include call keyword sync info)
         first_line = renamer.first_renamed_lineno or getattr(target_func, 'lineno', None)
         ctx.record_mutation(
             self.name,
-            f"Line {first_line or 'unknown'}: Renamed local variable within function scope {old_name} -> {new_name}",
+            f"Line {first_line or 'unknown'}: Local variable renaming within a function scope {old_name} -> {new_name}",
             first_line
         )
         return True
 
-
 class ParamRenameMutator(MutationOperator):
-    """Function parameter renaming mutator (including same-file call keyword synchronization).
-    When dependencies match a function parameter (e.g., vip) or the function name (e.g., score_user), prefer renaming that parameter and synchronizing keyword names in calls within the same file.
-    Positional argument calls are not changed; scope limited to the same source file.
+    """Function parameter renaming operator (with same-file call keyword synchronization).
+
+    When a dependency hint matches a function parameter (e.g., vip) or the function name (e.g., score_user),
+    this operator prefers renaming that parameter, and synchronizes keyword argument names at call sites
+    within the same source file.
+
+    Notes:
+    - Positional-argument calls are NOT modified.
+    - Scope is limited to the same source file only.
     """
     def __init__(self):
         super().__init__("ParamRenameMutator")
         self.candidates: List[Tuple[ast.AST, str]] = []
+
     @staticmethod
     def _iter_func_nodes(tree: ast.AST) -> List[ast.AST]:
         return [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+
     @staticmethod
     def _collect_params(fn: ast.AST) -> List[str]:
         names: List[str] = []
@@ -515,6 +617,7 @@ class ParamRenameMutator(MutationOperator):
             if getattr(args, 'kwarg', None):
                 names.append(args.kwarg.arg)
         return names
+
     def can_apply(self, tree: ast.AST) -> bool:
         self.candidates = []
         for fn in ParamRenameMutator._iter_func_nodes(tree):
@@ -525,6 +628,7 @@ class ParamRenameMutator(MutationOperator):
                     continue
                 self.candidates.append((fn, name))
         return len(self.candidates) > 0
+
     class ParamScopeRenamer(ast.NodeTransformer):
         def __init__(self, target_func: ast.AST, old: str, new: str, globals_: Set[str], nonlocals_: Set[str]):
             self.target_func = target_func
@@ -533,22 +637,27 @@ class ParamRenameMutator(MutationOperator):
             self.globals_ = set(globals_)
             self.nonlocals_ = set(nonlocals_)
             self.first_renamed_lineno: Optional[int] = None
+
         def visit_ClassDef(self, node: ast.ClassDef):
             return node
+
         def visit_Lambda(self, node: ast.Lambda):
             return node
+
         def visit_FunctionDef(self, node: ast.FunctionDef):
             if node is not self.target_func:
                 return node
             self._rename_args(node.args)
             node.body = [self.visit(stmt) for stmt in node.body]
             return node
+
         def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef):
             if node is not self.target_func:
                 return node
             self._rename_args(node.args)
             node.body = [self.visit(stmt) for stmt in node.body]
             return node
+
         def _rename_args(self, args: ast.arguments):
             def rename_arg(a: ast.arg):
                 if a and a.arg == self.old and self.old not in self.globals_ and self.old not in self.nonlocals_:
@@ -563,24 +672,29 @@ class ParamRenameMutator(MutationOperator):
                 rename_arg(args.vararg)
             if getattr(args, 'kwarg', None):
                 rename_arg(args.kwarg)
+
         def visit_Global(self, node: ast.Global):
             self.globals_.update(node.names)
             return node
+
         def visit_Nonlocal(self, node: ast.Nonlocal):
             self.nonlocals_.update(node.names)
             return node
+
         def visit_Name(self, node: ast.Name):
             if node.id == self.old and self.old not in self.globals_ and self.old not in self.nonlocals_:
                 node.id = self.new
                 if self.first_renamed_lineno is None and hasattr(node, 'lineno'):
                     self.first_renamed_lineno = node.lineno
             return node
+
     class CallKeywordSync(ast.NodeTransformer):
         def __init__(self, func_name: str, old_kw: str, new_kw: str):
             self.func_name = func_name
             self.old_kw = old_kw
             self.new_kw = new_kw
             self.updated_lines: List[int] = []
+
         def visit_Call(self, node: ast.Call):
             try:
                 is_target = False
@@ -588,22 +702,27 @@ class ParamRenameMutator(MutationOperator):
                     is_target = True
                 elif isinstance(node.func, ast.Attribute) and getattr(node.func, 'attr', None) == self.func_name:
                     is_target = True
+
                 if is_target and getattr(node, 'keywords', None):
                     for kw in node.keywords:
                         if kw.arg == self.old_kw:
                             kw.arg = self.new_kw
                             if hasattr(node, 'lineno') and isinstance(node.lineno, int):
                                 self.updated_lines.append(node.lineno)
+
                 self.generic_visit(node)
                 return node
             except Exception:
                 return node
+
     def apply(self, tree: ast.AST, ctx: MutationContext) -> bool:
         if not self.can_apply(tree):
             return False
+
         coverage_lines: Set[int] = set(getattr(ctx, 'coverage_info', set()) or set())
         deps: Set[str] = set(getattr(ctx, 'priority_dependencies', set()) or set())
         candidates = list(self.candidates)
+
         param_matched: List[Tuple[ast.AST, str]] = []
         func_matched: List[Tuple[ast.AST, str]] = []
         if deps:
@@ -613,24 +732,30 @@ class ParamRenameMutator(MutationOperator):
                     param_matched.append((fn, name))
                 elif isinstance(fn_name, str) and MutationOperator._normalize_dep(fn_name) in deps:
                     func_matched.append((fn, name))
+
         preferred = param_matched if param_matched else func_matched
+
         def func_has_covered_line(fn: ast.AST) -> bool:
             for n in ast.walk(fn):
                 ln = getattr(n, 'lineno', None)
                 if isinstance(ln, int) and ln in coverage_lines:
                     return True
             return False
+
         def choose_from(cands: List[Tuple[ast.AST, str]]) -> Tuple[ast.AST, str]:
             if coverage_lines:
                 covered_cands = [(fn, name) for (fn, name) in cands if func_has_covered_line(fn)]
                 if covered_cands:
                     return ctx.random.choice(covered_cands)
             return ctx.random.choice(cands)
+
         target_func, old_name = choose_from(preferred or candidates)
         new_name = f"mutated_{old_name}_{ctx.random.randint(1000, 9999)}"
+
         globals_, nonlocals_ = VariableRenameMutator._collect_global_nonlocal(target_func)
         renamer = ParamRenameMutator.ParamScopeRenamer(target_func, old_name, new_name, globals_, nonlocals_)
         renamer.visit(target_func)
+
         func_name = getattr(target_func, 'name', None)
         updated_lines: List[int] = []
         if isinstance(func_name, str) and func_name:
@@ -640,9 +765,11 @@ class ParamRenameMutator(MutationOperator):
                 updated_lines = sync.updated_lines
             except Exception:
                 updated_lines = []
+
         first_line_candidates = [renamer.first_renamed_lineno or getattr(target_func, 'lineno', None)] + (updated_lines[:1] if updated_lines else [])
         first_line = next((ln for ln in first_line_candidates if isinstance(ln, int)), None)
-        extra = f"; synchronized call keyword {old_name} -> {new_name}" if updated_lines else ""
+
+        extra = f"; Synchronously updated call keyword {old_name} -> {new_name}" if updated_lines else ""
         ctx.record_mutation(
             self.name,
             f"Line {first_line or 'unknown'}: Renamed function parameter {old_name} -> {new_name}{extra}",
@@ -650,51 +777,94 @@ class ParamRenameMutator(MutationOperator):
         )
         return True
 
+
 class KeywordArgValueMutator(MutationOperator):
-    """Keyword argument value mutator.
-    When dependencies match keyword.arg (e.g., vip), prefer applying small value changes to that keyword (boolean flip, numeric tweak).
-    This is a non-renaming operator to demonstrate dependency-driven value mutations.
+    """Keyword-argument value mutation operator.
+
+    Approach:
+    - Collect keyword arguments from all Call nodes where the value is a bool/int/float constant.
+    - If priority_dependencies hits some keyword names (e.g., "vip"), then only mutate those keywords
+      ("name-targeted" mutation).
+    - If no keyword name is hit by deps, fall back to the generic match_dependencies(kw/call, deps) logic.
     """
     def __init__(self):
         super().__init__("KeywordArgValueMutator", weight=1.2)
         self.candidates: List[Tuple[ast.Call, ast.keyword]] = []
-    
+
     def can_apply(self, tree: ast.AST) -> bool:
         self.candidates = []
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
-                for kw in getattr(node, 'keywords', []) or []:
-                    # Collect only constant values amenable to small changes (bool/int/float)
-                    val = getattr(kw, 'value', None)
-                    if isinstance(val, ast.Constant) and isinstance(val.value, (bool, int, float)) and isinstance(kw.arg, str):
+                for kw in getattr(node, "keywords", []) or []:
+                    val = getattr(kw, "value", None)
+                    # Only accept constant bool/int/float, and kw.arg must be a string
+                    if (
+                        isinstance(val, ast.Constant)
+                        and isinstance(val.value, (bool, int, float))
+                        and isinstance(kw.arg, str)
+                    ):
                         self.candidates.append((node, kw))
         return len(self.candidates) > 0
-    
+
     def apply(self, tree: ast.AST, ctx: MutationContext) -> bool:
         if not self.can_apply(tree):
             return False
-        deps = set(getattr(ctx, 'priority_dependencies', set()) or set())
-        coverage_lines: Set[int] = set(getattr(ctx, 'coverage_info', set()) or set())
-        
-        # Dependency-priority filtering
-        pref = []
+
+        # Read dependency hints & coverage info from the context
+        deps: Set[str] = set(getattr(ctx, "priority_dependencies", set()) or set())
+        coverage_lines: Set[int] = set(getattr(ctx, "coverage_info", set()) or set())
+
+        # ===== Dependency-prioritized filtering =====
+        pref: List[Tuple[ast.Call, ast.keyword]] = []
         if deps:
+            # First, detect keyword names hit by deps (e.g., "vip")
+            arg_hit_names: Set[str] = set(
+                kw.arg
+                for _, kw in self.candidates
+                if isinstance(kw, ast.keyword)
+                and isinstance(kw.arg, str)
+                and kw.arg in deps
+            )
+
             for call, kw in self.candidates:
-                if MutationOperator.match_dependencies(kw, deps) or MutationOperator.match_dependencies(call, deps):
+                hit = False
+
+                if arg_hit_names:
+                    # If any "name-hit" keywords exist, restrict selection to those keywords only
+                    if isinstance(kw, ast.keyword) and isinstance(kw.arg, str) and kw.arg in arg_hit_names:
+                        hit = True
+                else:
+                    # Otherwise, fall back to AST-level dependency matching (function name / context)
+                    if (
+                        MutationOperator.match_dependencies(kw, deps)
+                        or MutationOperator.match_dependencies(call, deps)
+                    ):
+                        hit = True
+
+                if hit:
                     pref.append((call, kw))
-        cands = pref if pref else self.candidates
-        
-        def covered_first(c: List[Tuple[ast.Call, ast.keyword]]):
-            if coverage_lines:
-                covered = [(call, kw) for (call, kw) in c if isinstance(getattr(call, 'lineno', None), int) and call.lineno in coverage_lines]
-                if covered:
-                    return covered
-            return c
-        cands = covered_first(cands)
-        
+
+        # Use dependency-filtered candidates if available; otherwise fall back to all candidates
+        cands: List[Tuple[ast.Call, ast.keyword]] = pref if pref else self.candidates
+
+        # ===== Coverage-first: prefer calls on executed lines =====
+        if coverage_lines:
+            covered: List[Tuple[ast.Call, ast.keyword]] = []
+            for call, kw in cands:
+                ln = getattr(call, "lineno", None)
+                if isinstance(ln, int) and ln in coverage_lines:
+                    covered.append((call, kw))
+            if covered:
+                cands = covered
+
+        if not cands:
+            return False
+
+        # Randomly pick a keyword and mutate its value
         call, kw = ctx.random.choice(cands)
         val = kw.value
         old_desc = None
+
         if isinstance(val, ast.Constant) and isinstance(val.value, bool):
             old_desc = str(val.value)
             val.value = not val.value
@@ -707,26 +877,29 @@ class KeywordArgValueMutator(MutationOperator):
             delta = ctx.random.choice([-0.1, 0.1])
             val.value = round(val.value + delta, 3)
         else:
+            # Should not happen because can_apply filters types
             return False
-        
-        ln = getattr(call, 'lineno', None)
+
+        ln = getattr(call, "lineno", None)
         ctx.record_mutation(
             self.name,
-            f"Line {ln or 'unknown'}: Changed keyword argument value {kw.arg} = {old_desc} -> {ast.unparse(kw.value)}",
-            ln
+            f"Line {ln or 'unknown'}: Keyword argument value changed {kw.arg} = {old_desc} -> {ast.unparse(kw.value)}",
+            ln,
         )
         return True
 
 
 class AttributeRenameMutator(MutationOperator):
-    """Attribute renaming mutator.
-    When Attribute.attr matches the dependency list, prefer renaming the attribute.
-    For compatibility: within a resolvable function scope, consistently rename the same attribute name on the same base variable; otherwise only rewrite the target node.
+    """Attribute renaming mutation operator.
+
+    When Attribute.attr hits the dependency list, prefer attribute renaming.
+    For compatibility: if an enclosing function scope can be found, consistently rewrite the same attribute name
+    on the same base variable within that function; otherwise rewrite only the selected node.
     """
     def __init__(self):
         super().__init__("AttributeRenameMutator")
         self.candidates: List[ast.Attribute] = []
-    
+
     def can_apply(self, tree: ast.AST) -> bool:
         self.candidates = []
         for node in ast.walk(tree):
@@ -734,7 +907,7 @@ class AttributeRenameMutator(MutationOperator):
                 if not node.attr.startswith('__'):
                     self.candidates.append(node)
         return len(self.candidates) > 0
-    
+
     @staticmethod
     def _find_enclosing_function(tree: ast.AST, target: ast.AST) -> Optional[ast.AST]:
         for fn in [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
@@ -742,7 +915,7 @@ class AttributeRenameMutator(MutationOperator):
                 if n is target:
                     return fn
         return None
-    
+
     class FunctionAttributeRenamer(ast.NodeTransformer):
         def __init__(self, target_func: ast.AST, base_name: Optional[str], old: str, new: str):
             self.target_func = target_func
@@ -750,17 +923,19 @@ class AttributeRenameMutator(MutationOperator):
             self.old = old
             self.new = new
             self.first_renamed_line: Optional[int] = None
-        
+
         def visit_FunctionDef(self, node: ast.FunctionDef):
             if node is not self.target_func:
                 return node
             node.body = [self.visit(stmt) for stmt in node.body]
             return node
+
         def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef):
             if node is not self.target_func:
                 return node
             node.body = [self.visit(stmt) for stmt in node.body]
             return node
+
         def visit_Attribute(self, node: ast.Attribute):
             try:
                 base_ok = True
@@ -773,33 +948,35 @@ class AttributeRenameMutator(MutationOperator):
             except Exception:
                 pass
             return node
-    
+
     def apply(self, tree: ast.AST, ctx: MutationContext) -> bool:
         if not self.can_apply(tree):
             return False
+
         deps = set(getattr(ctx, 'priority_dependencies', set()) or set())
         coverage_lines: Set[int] = set(getattr(ctx, 'coverage_info', set()) or set())
-        
+
         pref = []
         if deps:
             for attr in self.candidates:
                 if MutationOperator.match_dependencies(attr, deps):
                     pref.append(attr)
         cands = pref if pref else self.candidates
-        
+
         def covered_first(c: List[ast.Attribute]):
             if coverage_lines:
                 covered = [a for a in c if isinstance(getattr(a, 'lineno', None), int) and a.lineno in coverage_lines]
                 if covered:
                     return covered
             return c
+
         cands = covered_first(cands)
-        
+
         target = ctx.random.choice(cands)
         old = target.attr
         new = f"mutated_{old}_{ctx.random.randint(1000, 9999)}"
-        
-        # Prefer consistent renaming within the function scope
+
+        # Try best-effort consistent renaming within the enclosing function scope
         base_name = target.value.id if isinstance(target.value, ast.Name) else None
         fn = self._find_enclosing_function(tree, target)
         first_line = getattr(target, 'lineno', None)
@@ -810,27 +987,29 @@ class AttributeRenameMutator(MutationOperator):
                 if isinstance(ren.first_renamed_line, int):
                     first_line = ren.first_renamed_line
             except Exception:
-                # Fallback to rewriting only the target node
+                # Fallback: rewrite only the selected node
                 target.attr = new
         else:
             target.attr = new
-        
+
         ctx.record_mutation(
             self.name,
-            f"Line {first_line or 'unknown'}: Renamed attribute {old} -> {new}",
+            f"Line {first_line or 'unknown'}: Rename attribute {old} -> {new}",
             first_line
         )
         return True
 
 
 class FunctionRenameMutator(MutationOperator):
-    """Function name renaming mutator.
-    When dependencies match the function name or its parameter names, prefer renaming the function and synchronizing direct calls within the same file (Name/Attribute directly resolvable).
+    """Function name renaming mutation operator.
+
+    When a dependency hint hits the function name or any of its parameter names, prefer renaming the function.
+    Also attempts to synchronize call sites in the same file (directly resolvable Name/Attribute calls).
     """
     def __init__(self):
         super().__init__("FunctionRenameMutator")
         self.candidates: List[ast.AST] = []
-    
+
     def can_apply(self, tree: ast.AST) -> bool:
         self.candidates = []
         for fn in [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
@@ -838,7 +1017,7 @@ class FunctionRenameMutator(MutationOperator):
             if isinstance(name, str) and name and not name.startswith('__'):
                 self.candidates.append(fn)
         return len(self.candidates) > 0
-    
+
     @staticmethod
     def _func_has_param_hit(fn: ast.AST, deps: Set[str]) -> bool:
         try:
@@ -857,12 +1036,13 @@ class FunctionRenameMutator(MutationOperator):
             return False
         except Exception:
             return False
-    
+
     class CallFunctionNameSync(ast.NodeTransformer):
         def __init__(self, old: str, new: str):
             self.old = old
             self.new = new
             self.updated_lines: List[int] = []
+
         def visit_Call(self, node: ast.Call):
             try:
                 if isinstance(node.func, ast.Name) and node.func.id == self.old:
@@ -877,138 +1057,415 @@ class FunctionRenameMutator(MutationOperator):
                 pass
             self.generic_visit(node)
             return node
-    
+
     def apply(self, tree: ast.AST, ctx: MutationContext) -> bool:
         if not self.can_apply(tree):
             return False
+
         deps = set(getattr(ctx, 'priority_dependencies', set()) or set())
         coverage_lines: Set[int] = set(getattr(ctx, 'coverage_info', set()) or set())
-        
+
         pref: List[ast.AST] = []
         if deps:
+            deps_norm = {MutationOperator._normalize_dep(d) for d in deps}
             for fn in self.candidates:
                 fname = getattr(fn, 'name', '')
-                if MutationOperator._normalize_dep(fname) in {MutationOperator._normalize_dep(d) for d in deps}:
+                if MutationOperator._normalize_dep(fname) in deps_norm:
                     pref.append(fn)
                 elif FunctionRenameMutator._func_has_param_hit(fn, deps):
                     pref.append(fn)
+
         cands = pref if pref else self.candidates
-        
+
         def covered_first(c: List[ast.AST]):
             if coverage_lines:
-                covered = [fn for fn in c if any(isinstance(getattr(n, 'lineno', None), int) and getattr(n, 'lineno', None) in coverage_lines for n in ast.walk(fn))]
+                covered = [
+                    fn for fn in c
+                    if any(
+                        isinstance(getattr(n, 'lineno', None), int) and getattr(n, 'lineno', None) in coverage_lines
+                        for n in ast.walk(fn)
+                    )
+                ]
                 if covered:
                     return covered
             return c
+
         cands = covered_first(cands)
-        
+
         target_fn = ctx.random.choice(cands)
         old = getattr(target_fn, 'name', '')
         new = f"mutated_{old}_{ctx.random.randint(1000, 9999)}"
-        
-        # Rename definition
+
+        # Rename the function definition
         target_fn.name = new
-        
-        # Synchronize calls within the same file
+
+        # Synchronize same-file calls
         try:
             sync = FunctionRenameMutator.CallFunctionNameSync(old, new)
             sync.visit(tree)
             updated_lines = sync.updated_lines
         except Exception:
             updated_lines = []
-        
+
         first_line = getattr(target_fn, 'lineno', None)
-        extra = f"; synchronized calls {old} -> {new}" if updated_lines else ""
+        extra = f"; Synchronously updated calls {old} -> {new}" if updated_lines else ""
         ctx.record_mutation(
             self.name,
-            f"Line {first_line or 'unknown'}: Renamed function name {old} -> {new}{extra}",
+            f"Line {first_line or 'unknown'}: Function renaming {old} -> {new}{extra}",
             first_line
         )
         return True
 
-
 class StatementDeletionMutator(MutationOperator):
-    """Statement deletion mutator."""
-    
+    """
+    Statement deletion mutation operator with safety guards + dependency/coverage preference.
+
+    Safety goals:
+    - Do not delete a statement if it introduces a name for the first time and that name is
+      later read before being redefined (prevents NameError).
+    - Protect module/class/function docstring as the first body element.
+    - Prefer statements that touch priority dependencies.
+    - Prefer statements on covered lines when coverage info is available.
+    """
+
     def __init__(self):
         super().__init__("StatementDeletionMutator")
-        self.deletable_statements = []
-    
+        # Each candidate: (parent_node_with_body, index_in_body, stmt_node)
+        self.deletable_statements: List[Tuple[ast.AST, int, ast.AST]] = []
+
     def can_apply(self, tree: ast.AST) -> bool:
-        """Check whether there are statements that can be deleted."""
+        """Collect deletable statement candidates."""
         self.deletable_statements = []
-        
         for node in ast.walk(tree):
-            if hasattr(node, 'body') and isinstance(node.body, list):
-                for i, stmt in enumerate(node.body):
-                    # Delete only non-critical statements (avoid removing function/class definitions, etc.)
-                    if isinstance(stmt, (ast.Assign, ast.AugAssign, ast.Expr)):
+            body = getattr(node, "body", None)
+            if isinstance(body, list):
+                for i, stmt in enumerate(body):
+                    # Only consider simple statements. Skip control blocks and function defs.
+                    if isinstance(
+                        stmt,
+                        (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Expr, ast.Import, ast.ImportFrom),
+                    ):
                         self.deletable_statements.append((node, i, stmt))
-        
         return len(self.deletable_statements) > 0
-    
-    def apply(self, tree: ast.AST, ctx: MutationContext) -> bool:
-        """Delete a statement."""
-        if not self.can_apply(tree):
+
+    @staticmethod
+    def _assigned_names(stmt: ast.AST) -> Set[str]:
+        """Extract variable names written/defined by this statement (including imports)."""
+        names: Set[str] = set()
+
+        def collect(t: ast.AST):
+            if isinstance(t, ast.Name):
+                names.add(t.id)
+            elif isinstance(t, (ast.Tuple, ast.List)):
+                for e in t.elts:
+                    collect(e)
+
+        if isinstance(stmt, ast.Assign):
+            for t in getattr(stmt, "targets", []) or []:
+                collect(t)
+        elif isinstance(stmt, ast.AugAssign):
+            collect(getattr(stmt, "target", None))
+        elif isinstance(stmt, ast.AnnAssign):
+            collect(getattr(stmt, "target", None))
+        elif isinstance(stmt, ast.Import):
+            # import inspect / import inspect as ins
+            for alias in stmt.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(stmt, ast.ImportFrom):
+            # from inspect import signature as sig
+            for alias in stmt.names:
+                names.add(alias.asname or alias.name)
+        return names
+
+    @staticmethod
+    def _statement_reads_names(stmt: ast.AST, names: Set[str]) -> bool:
+        """Return True if this statement reads any name in `names`."""
+        for n in ast.walk(stmt):
+            if isinstance(n, ast.Name) and isinstance(getattr(n, "ctx", None), ast.Load) and n.id in names:
+                return True
+        return False
+
+    @staticmethod
+    def _first_defs_in_scope(scope: ast.AST, idx: int, names: Set[str]) -> Set[str]:
+        """
+        Return the subset of `names` that are first-defined by scope.body[idx]
+        (i.e., not assigned/imported earlier within this scope.body).
+        """
+        first: Set[str] = set()
+        for name in names:
+            seen_before = False
+            for j in range(0, idx):
+                if name in StatementDeletionMutator._assigned_names(scope.body[j]):
+                    seen_before = True
+                    break
+            if not seen_before:
+                first.add(name)
+        return first
+
+    @staticmethod
+    def _first_defs_used_later(scope: ast.AST, idx: int, first_defs: Set[str]) -> bool:
+        """
+        Return True if any first-defined name is read later before being redefined.
+        This indicates deleting this statement could cause NameError.
+        """
+        alive: Set[str] = set(first_defs)
+        if not alive:
             return False
-        
-        # Randomly select a statement to delete
-        parent_node, stmt_index, stmt = ctx.random.choice(self.deletable_statements)
-        
-        # Delete the statement
-        del parent_node.body[stmt_index]
-        
-        # Record mutation
-        stmt_type = type(stmt).__name__
-        stmt_line = getattr(stmt, 'lineno', None)
-        ctx.record_mutation(
-            self.name,
-            f"Line {stmt_line or 'unknown'}: Deleted statement {stmt_type}",
-            stmt_line
-        )
-        
+
+        for j in range(idx + 1, len(getattr(scope, "body", []))):
+            stmt = scope.body[j]
+            if StatementDeletionMutator._statement_reads_names(stmt, alive):
+                return True
+            alive -= StatementDeletionMutator._assigned_names(stmt)
+            if not alive:
+                return False
+        return False
+
+    # ============================================================
+    # Helpers for dependency preference and metadata
+    # ============================================================
+    @staticmethod
+    def _touches_dependency(node: ast.AST, deps: Set[str]) -> bool:
+        """Return True if node touches any dependency in deps; if deps empty, always True."""
+        if not deps:
+            return True
+        try:
+            return MutationOperator.match_dependencies(node, deps)
+        except Exception:
+            norm = {MutationOperator._normalize_dep(d) for d in deps}
+            for n in ast.walk(node):
+                if isinstance(n, ast.Name) and MutationOperator._normalize_dep(n.id) in norm:
+                    return True
+            return False
+
+    @staticmethod
+    def _any_lineno(node: ast.AST) -> Optional[int]:
+        """Best-effort: find any lineno within this node/subtree."""
+        ln = getattr(node, "lineno", None)
+        if isinstance(ln, int):
+            return ln
+        for n in ast.walk(node):
+            ln2 = getattr(n, "lineno", None)
+            if isinstance(ln2, int):
+                return ln2
+        return None
+
+    @staticmethod
+    def _ensure_non_empty_body(parent: ast.AST, deleted_stmt: ast.AST) -> bool:
+        """If parent.body becomes empty, insert a `pass` (except for Module).
+
+        Returns True if a pass was inserted.
+        """
+        body = getattr(parent, "body", None)
+        if not isinstance(body, list):
+            return False
+
+        # Module body can be empty; other suites usually cannot.
+        if isinstance(parent, ast.Module):
+            return False
+
+        if len(body) > 0:
+            return False
+
+        pass_node = ast.Pass()
+
+        # Give the pass a reasonable source location so ast.unparse() works well.
+        # Prefer deleted_stmt location; fallback to parent location; final fallback line=1.
+        line = getattr(deleted_stmt, "lineno", None)
+        col = getattr(deleted_stmt, "col_offset", None)
+        if not isinstance(line, int):
+            line = getattr(parent, "lineno", None)
+        if not isinstance(line, int):
+            line = 1
+        if not isinstance(col, int):
+            col = 0
+
+        pass_node.lineno = line
+        pass_node.col_offset = col
+
+        body.append(pass_node)
+        ast.fix_missing_locations(pass_node)
         return True
 
-
-class BooleanConditionFlipMutator(MutationOperator):
-    """Condition flip mutator - invert boolean conditions."""
-    
-    def __init__(self):
-        super().__init__("BooleanConditionFlipMutator")
-        self.target_nodes = []
-    
-    def can_apply(self, tree: ast.AST) -> bool:
-        """Check whether there are boolean conditions that can be flipped."""
-        self.target_nodes = []
-        for node in ast.walk(tree):
-            # Find conditions in if/while statements
-            if isinstance(node, (ast.If, ast.While)):
-                self.target_nodes.append(node)
-            # Find boolean operations
-            elif isinstance(node, ast.BoolOp):
-                self.target_nodes.append(node)
-        return len(self.target_nodes) > 0
-    
+    # ============================================================
+    # Main mutation logic
+    # ============================================================
     def apply(self, tree: ast.AST, ctx: MutationContext) -> bool:
-        """Flip a boolean condition."""
         if not self.can_apply(tree):
             return False
-        
-        target_node = ctx.random.choice(self.target_nodes)
-        
+        ast.fix_missing_locations(tree)
+        deps: Set[str] = set(getattr(ctx, "priority_dependencies", set()) or set())
+        coverage_lines: Set[int] = set(getattr(ctx, "coverage_info", set()) or set())
+
+        safe: List[Tuple[ast.AST, int, ast.AST]] = []
+        for parent, idx, stmt in self.deletable_statements:
+            # Skip docstring if it is the first statement in module/class/function.
+            if (
+                isinstance(stmt, ast.Expr)
+                and isinstance(getattr(stmt, "value", None), ast.Constant)
+                and isinstance(stmt.value.value, str)
+                and idx == 0
+                and isinstance(parent, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            ):
+                continue
+
+            # Safety: do not delete if it introduces a first definition that is used later.
+            assigned = self._assigned_names(stmt)
+            first_defs = self._first_defs_in_scope(parent, idx, assigned)
+            if self._first_defs_used_later(parent, idx, first_defs):
+                continue
+
+            # Dependency preference: skip if unrelated when deps are provided.
+            if not self._touches_dependency(stmt, deps):
+                continue
+
+            safe.append((parent, idx, stmt))
+
+        if not safe:
+            return False
+
+        # Coverage preference: if any safe statement is on an executed line, restrict to those.
+        if coverage_lines:
+            covered = [t for t in safe if self._any_lineno(t[2]) in coverage_lines]
+            if covered:
+                safe = covered
+
+        parent_node, stmt_index, stmt = ctx.random.choice(safe)
+
+        # IMPORTANT: capture line number before deleting the node.
+        stmt_line = self._any_lineno(stmt)
+        del parent_node.body[stmt_index]
+        # If we emptied a suite body, insert `pass` to keep syntax valid
+        inserted_pass = self._ensure_non_empty_body(parent_node, stmt)
+
+        # Record mutation with a real int line when available.
+        # (If stmt_line is None, engine may still try fallbacks; but mutator should provide line whenever possible.)
+        stmt_line = self._any_lineno(stmt)
+        extra = " (empty suite -> inserted pass)" if inserted_pass else ""
+        ctx.record_mutation(
+            self.name,
+            f"Line {stmt_line or 'unknown'}: delete statement {type(stmt).__name__}{extra}",
+            stmt_line,
+        )
+        return True
+class BooleanConditionFlipMutator(MutationOperator):
+    """Condition-flip mutation operator.
+
+    Flips boolean conditions, with dependency-prioritized selection support
+    (e.g., dep='loyalty_points' or 'vip').
+    """
+
+    def __init__(self):
+        super().__init__("BooleanConditionFlipMutator")
+        self.target_nodes: List[ast.AST] = []
+        # Track parent relationships to locate enclosing function, etc.
+        self.parent_map: Dict[ast.AST, ast.AST] = {}
+
+    def _build_parent_map(self, tree: ast.AST):
+        """Build parent_map: child -> parent."""
+        self.parent_map.clear()
+        for parent in ast.walk(tree):
+            for child in ast.iter_child_nodes(parent):
+                self.parent_map[child] = parent
+
+    def _enclosing_func_name(self, node: ast.AST) -> Optional[str]:
+        """Walk upwards and return the nearest enclosing function name (or None if not inside a function)."""
+        cur = node
+        visited = set()
+        while cur in self.parent_map and cur not in visited:
+            visited.add(cur)
+            cur = self.parent_map[cur]
+            if isinstance(cur, ast.FunctionDef):
+                return cur.name
+        return None
+
+    def can_apply(self, tree: ast.AST) -> bool:
+        """
+        Collect boolean-condition nodes that can be flipped:
+        - If / While tests (excluding entrypoint sentinels)
+        - BoolOp (and/or), excluding any subtree that contains entrypoint sentinels
+        """
+        self.target_nodes = []
+        self._build_parent_map(tree)
+
+        for node in ast.walk(tree):
+            # If/While condition: collect when test is not an entrypoint sentinel
+            if isinstance(node, (ast.If, ast.While)):
+                test = getattr(node, "test", None)
+                if test is not None and not MutationOperator.should_skip_node(test):
+                    self.target_nodes.append(node)
+            # Direct boolean operations: collect only if subtree does not contain entrypoint sentinels
+            elif isinstance(node, ast.BoolOp):
+                if not MutationOperator.should_skip_node(node):
+                    self.target_nodes.append(node)
+
+        return len(self.target_nodes) > 0
+
+    def apply(self, tree: ast.AST, ctx: MutationContext) -> bool:
+        """
+        Flip boolean conditions with a dependency-prioritized strategy:
+        1. If ctx.priority_dependencies is non-empty (e.g., ['loyalty_points'] or ['vip']),
+           prefer nodes where:
+             - the enclosing function name is in deps (e.g., an if inside loyalty_points),
+             - or the node/test contains dependency identifiers.
+        2. If no deps match, fall back to all candidates.
+        3. If coverage_info is available, further prefer nodes on covered lines.
+        """
+        if not self.can_apply(tree):
+            return False
+
+        deps = set(getattr(ctx, "priority_dependencies", []) or [])
+        coverage_lines: Set[int] = set(getattr(ctx, "coverage_info", []) or set())
+
+        candidates: List[ast.AST] = list(self.target_nodes)
+
+        # ------- Dependency-prioritized filtering -------
+        if deps:
+            dep_matched: List[ast.AST] = []
+            for node in candidates:
+                func_name = self._enclosing_func_name(node)
+                func_hit = func_name in deps if func_name is not None else False
+
+                node_hit = MutationOperator.match_dependencies(node, deps)
+                test_hit = False
+                if isinstance(node, (ast.If, ast.While)):
+                    test = getattr(node, "test", None)
+                    if test is not None and MutationOperator.match_dependencies(test, deps):
+                        test_hit = True
+
+                if func_hit or node_hit or test_hit:
+                    dep_matched.append(node)
+
+            if dep_matched:
+                candidates = dep_matched
+
+        # ------- Coverage-first (if coverage_info is present) -------
+        if coverage_lines:
+            covered = [
+                n for n in candidates
+                if isinstance(getattr(n, "lineno", None), int)
+                and n.lineno in coverage_lines
+            ]
+            if covered:
+                candidates = covered
+
+        if not candidates:
+            # Should not happen, but keep a safe fallback
+            return False
+
+        target_node = ctx.random.choice(candidates)
+
+        # ------- Apply the actual flip -------
         if isinstance(target_node, (ast.If, ast.While)):
-            # Flip condition: condition -> not condition
             original_test = target_node.test
             target_node.test = ast.UnaryOp(op=ast.Not(), operand=original_test)
-            
-            node_line = getattr(target_node, 'lineno', None)
+            node_line = getattr(target_node, "lineno", None)
             ctx.record_mutation(
                 self.name,
-                f"Line {node_line or 'unknown'}: Flipped condition {type(target_node).__name__}",
-                node_line
+                f"Line {node_line or 'unknown'}: Flip condition in {type(target_node).__name__}",
+                node_line,
             )
         elif isinstance(target_node, ast.BoolOp):
-            # Flip boolean operator: and <-> or
             if isinstance(target_node.op, ast.And):
                 target_node.op = ast.Or()
                 op_change = "And -> Or"
@@ -1017,270 +1474,456 @@ class BooleanConditionFlipMutator(MutationOperator):
                 op_change = "Or -> And"
             else:
                 return False
-            
-            node_line = getattr(target_node, 'lineno', None)
+            node_line = getattr(target_node, "lineno", None)
             ctx.record_mutation(
                 self.name,
-                f"Line {node_line or 'unknown'}: Flipped boolean operator {op_change}",
-                node_line
+                f"Line {node_line or 'unknown'}: Flip boolean operator {op_change}",
+                node_line,
             )
-        
+        else:
+            return False
+
         return True
 
 
 class LoopBoundaryMutator(MutationOperator):
-    """Loop boundary mutation operator - alter loop boundary conditions."""
-    
+    """Loop-boundary mutation operator.
+
+    Modifies for/while boundary values (only changes upper bound / comparator value),
+    and avoids accidentally changing the range() step.
+    """
+
     def __init__(self):
         super().__init__("LoopBoundaryMutator")
         self.target_nodes = []
-    
+
     def can_apply(self, tree: ast.AST) -> bool:
         """Check whether there are loop boundaries that can be modified."""
         self.target_nodes = []
         for node in ast.walk(tree):
-            # Look for range() calls in for-loops
+            # Find range(...) calls in for loops
             if isinstance(node, ast.For) and isinstance(node.iter, ast.Call):
-                if (isinstance(node.iter.func, ast.Name) and 
-                    node.iter.func.id == 'range'):
+                if isinstance(node.iter.func, ast.Name) and node.iter.func.id == 'range':
                     self.target_nodes.append(node.iter)
-            # Look for comparison conditions in while-loops
+            # Find comparison conditions in while loops
             elif isinstance(node, ast.While) and isinstance(node.test, ast.Compare):
                 self.target_nodes.append(node.test)
         return len(self.target_nodes) > 0
-    
+
+    @staticmethod
+    def _range_stop_index(args: list) -> int:
+        """
+        Return the index of the stop argument in range(...):
+        - range(stop)                -> 0
+        - range(start, stop)         -> 1
+        - range(start, stop, step)   -> 1   (do NOT touch step = args[2])
+        """
+        return 0 if len(args) == 1 else 1
+
     def apply(self, tree: ast.AST, ctx: MutationContext) -> bool:
         """Modify loop boundary."""
         if not self.can_apply(tree):
             return False
-        
+
         target_node = ctx.random.choice(self.target_nodes)
-        
-        if isinstance(target_node, ast.Call):  # range() call
-            # Modify parameters of range()
+
+        # --- Handle for range(...) upper bound ---
+        if isinstance(target_node, ast.Call):
+            # Must be builtin range
+            if not (isinstance(target_node.func, ast.Name) and target_node.func.id == 'range'):
+                return False
+
             if len(target_node.args) >= 1:
-                # Get the last argument (upper bound)
-                last_arg = target_node.args[-1]
-                if isinstance(last_arg, ast.Constant) and isinstance(last_arg.value, int):
-                    old_value = last_arg.value
-                    # Randomly +/- 1
-                    delta = ctx.random.choice([-1, 1])
-                    new_value = max(0, old_value + delta)  # ensure non-negative
-                    last_arg.value = new_value
-                    
-                    node_line = getattr(target_node, 'lineno', None)
-                    ctx.record_mutation(
-                        self.name,
-                        f"Line {node_line or 'unknown'}: Modified range boundary {old_value} -> {new_value}",
-                        node_line
-                    )
-                    return True
-        
-        elif isinstance(target_node, ast.Compare):  # while condition
-            # Modify comparison value
-            if target_node.ops and len(target_node.comparators) >= 1:
-                comparator = target_node.comparators[0]
-                if isinstance(comparator, ast.Constant) and isinstance(comparator.value, int):
-                    old_value = comparator.value
-                    delta = ctx.random.choice([-1, 1])
+                stop_idx = self._range_stop_index(target_node.args)
+                stop_node = target_node.args[stop_idx]
+
+                # Randomly +/- 1
+                delta = 1 if ctx.random.random() < 0.5 else -1
+
+                # Constant upper bound: change directly; prevent negative for range(stop)
+                if isinstance(stop_node, ast.Constant) and isinstance(stop_node.value, int):
+                    old_value = stop_node.value
                     new_value = old_value + delta
-                    comparator.value = new_value
-                    
+                    if stop_idx == 0:
+                        new_value = max(0, new_value)  # avoid negatives only for range(stop)
+                    stop_node.value = new_value
+
                     node_line = getattr(target_node, 'lineno', None)
                     ctx.record_mutation(
                         self.name,
-                        f"Line {node_line or 'unknown'}: Modified while boundary value {old_value} -> {new_value}",
+                        f"Line {node_line or 'unknown'}: Change range upper bound {old_value} -> {new_value}",
                         node_line
                     )
                     return True
-        
+
+                # Non-constant upper bound: wrap as (stop_expr ± 1)
+                try:
+                    old_src = ast.unparse(stop_node)
+                except Exception:
+                    old_src = "<expr>"
+                new_expr = ast.BinOp(
+                    left=stop_node,
+                    op=ast.Add() if delta == 1 else ast.Sub(),
+                    right=ast.Constant(value=1)
+                )
+                target_node.args[stop_idx] = new_expr
+
+                node_line = getattr(target_node, 'lineno', None)
+                ctx.record_mutation(
+                    self.name,
+                    f"Line {node_line or 'unknown'}: Range upper bound modification {old_src} {'+' if delta == 1 else '-'} 1",
+                    node_line
+                )
+                return True
+
+        # --- Handle while loop comparator boundary value ---
+        elif isinstance(target_node, ast.Compare):
+            # Modify the comparator value, not the comparison operator
+            if target_node.ops and len(target_node.comparators) >= 1:
+                comp = target_node.comparators[0]
+                delta = 1 if ctx.random.random() < 0.5 else -1
+
+                if isinstance(comp, ast.Constant) and isinstance(comp.value, int):
+                    old_value = comp.value
+                    new_value = old_value + delta
+                    comp.value = new_value
+
+                    node_line = getattr(target_node, 'lineno', None)
+                    ctx.record_mutation(
+                        self.name,
+                        f"Line {node_line or 'unknown'}: While-loop boundary modification {old_value} -> {new_value}",
+                        node_line
+                    )
+                    return True
+
+                # Non-constant comparator: wrap as (comp ± 1)
+                try:
+                    old_src = ast.unparse(comp)
+                except Exception:
+                    old_src = "<expr>"
+                new_expr = ast.BinOp(
+                    left=comp,
+                    op=ast.Add() if delta == 1 else ast.Sub(),
+                    right=ast.Constant(value=1)
+                )
+                target_node.comparators[0] = new_expr
+
+                node_line = getattr(target_node, 'lineno', None)
+                ctx.record_mutation(
+                    self.name,
+                    f"Line {node_line or 'unknown'}: While-loop boundary modification {old_src} {'+' if delta == 1 else '-'} 1",
+                    node_line
+                )
+                return True
+
         return False
 
 
 class FunctionCallParameterMutator(MutationOperator):
-    """Function-call parameter mutation operator - modify function call arguments."""
-    
+    """Function-call argument mutation operator.
+
+    Mutates arguments in function calls.
+    """
+
     def __init__(self):
         super().__init__("FunctionCallParameterMutator")
         self.target_nodes = []
-    
+
     def can_apply(self, tree: ast.AST) -> bool:
-        """Check whether there are function calls that can be modified."""
+        """Check whether there are function calls eligible for argument mutation."""
         self.target_nodes = []
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and len(node.args) >= 2:
                 # Only handle calls with multiple positional arguments
                 self.target_nodes.append(node)
         return len(self.target_nodes) > 0
-    
+
     def apply(self, tree: ast.AST, ctx: MutationContext) -> bool:
-        """Modify function call arguments."""
+        """Mutate function-call arguments."""
         if not self.can_apply(tree):
             return False
-        
+
         target_node = ctx.random.choice(self.target_nodes)
-        
-        # Randomly choose mutation type
+
+        # Randomly select a mutation type
         mutation_type = ctx.random.choice(['swap', 'duplicate', 'remove'])
-        
+
         if mutation_type == 'swap' and len(target_node.args) >= 2:
-            # Swap two argument positions
+            # Swap the positions of two arguments
             i, j = ctx.random.sample(range(len(target_node.args)), 2)
             target_node.args[i], target_node.args[j] = target_node.args[j], target_node.args[i]
-            
+
             node_line = getattr(target_node, 'lineno', None)
             ctx.record_mutation(
                 self.name,
-                f"Line {node_line or 'unknown'}: Swapped function argument positions {i} <-> {j}",
+                f"Line {node_line or 'unknown'}: Swap call arguments {i} <-> {j}",
                 node_line
             )
             return True
-        
+
         elif mutation_type == 'duplicate' and len(target_node.args) >= 1:
             # Duplicate one argument
             idx = ctx.random.randint(0, len(target_node.args) - 1)
             duplicated_arg = copy.deepcopy(target_node.args[idx])
             target_node.args.append(duplicated_arg)
-            
+
             node_line = getattr(target_node, 'lineno', None)
             ctx.record_mutation(
                 self.name,
-                f"Line {node_line or 'unknown'}: Duplicated function argument {idx}",
+                f"Line {node_line or 'unknown'}: Duplicate call argument at index {idx}",
                 node_line
             )
             return True
-        
+
         elif mutation_type == 'remove' and len(target_node.args) >= 2:
             # Remove one argument (keep at least one)
             idx = ctx.random.randint(0, len(target_node.args) - 1)
-            removed_arg = target_node.args.pop(idx)
-            
+            target_node.args.pop(idx)
+
             node_line = getattr(target_node, 'lineno', None)
             ctx.record_mutation(
                 self.name,
-                f"Line {node_line or 'unknown'}: Removed function argument {idx}",
+                f"Line {node_line or 'unknown'}: Remove call argument at index {idx}",
                 node_line
             )
             return True
-        
+
         return False
-
-
 class DataStructureMutator(MutationOperator):
-    """Data structure mutation operator - change data structure types."""
-    
+    """
+    Data structure mutation operator.
+
+    Mutates container literal types:
+      - List  -> Tuple (with a conservative guard for common list-mutating method usage)
+      - Tuple -> List
+      - Set   -> List
+      - Dict  -> swap keys/values (only when lengths match and non-empty)
+
+    Important safety rule:
+      - Never mutate nodes that are part of type annotations (arg annotations, AnnAssign annotations,
+        function return annotations). This prevents invalid mutants like Dict[[str, float]].
+    """
+
     def __init__(self):
         super().__init__("DataStructureMutator")
-        self.target_nodes = []
-    
+        self.target_nodes: List[ast.AST] = []
+        self._annotation_nodes: Set[int] = set()
+
+    # -------------------------
+    # Helpers
+    # -------------------------
+    @staticmethod
+    def _any_lineno(node: ast.AST) -> Optional[int]:
+        """Best-effort: find a lineno on this node or its descendants."""
+        ln = getattr(node, "lineno", None)
+        if isinstance(ln, int):
+            return ln
+        for n in ast.walk(node):
+            ln2 = getattr(n, "lineno", None)
+            if isinstance(ln2, int):
+                return ln2
+        return None
+
+    @staticmethod
+    def _find_parent_ref(tree: ast.AST, target: ast.AST):
+        """Find (parent, field_name, index) such that parent.<field_name>[index] is target
+        or parent.<field_name> is target.
+
+        Returns:
+            (parent_node, parent_field, parent_index)
+            - parent_index is None when the field is not a list.
+        """
+        for parent in ast.walk(tree):
+            for field, value in ast.iter_fields(parent):
+                if value is target:
+                    return parent, field, None
+                if isinstance(value, list):
+                    for i, item in enumerate(value):
+                        if item is target:
+                            return parent, field, i
+        return None, None, None
+
+    @staticmethod
+    def _replace_child(parent: ast.AST, field: str, index: Optional[int], new_node: ast.AST) -> None:
+        """Replace a child node on parent."""
+        if index is None:
+            setattr(parent, field, new_node)
+        else:
+            lst = getattr(parent, field)
+            lst[index] = new_node
+
+    @staticmethod
+    def _list_to_tuple_guard(tree: ast.AST, parent_node: ast.AST, target_node: ast.AST) -> bool:
+        """Return True if it is safe(ish) to convert a list literal to a tuple.
+
+        Heuristic: if the list literal is assigned to a variable name, and later we see
+        common list-mutating methods called on that variable, skip conversion.
+        This is conservative and not scope-aware, but filters many incompatible cases.
+        """
+        guard_methods = {"append", "extend", "insert", "pop", "remove", "clear", "sort"}
+
+        try:
+            if not (isinstance(parent_node, ast.Assign) and getattr(parent_node, "value", None) is target_node):
+                return True
+
+            # Collect assigned LHS names
+            lhs_names = set()
+            for t in getattr(parent_node, "targets", []) or []:
+                for sub in ast.walk(t):
+                    if isinstance(sub, ast.Name):
+                        lhs_names.add(sub.id)
+
+            if not lhs_names:
+                return True
+
+            assign_line = getattr(parent_node, "lineno", None)
+
+            # Scan for later mutating calls: x.append(...), x.pop(), etc.
+            for call in ast.walk(tree):
+                if not isinstance(call, ast.Call):
+                    continue
+                func = call.func
+                if not isinstance(func, ast.Attribute):
+                    continue
+                if func.attr not in guard_methods:
+                    continue
+                if not isinstance(func.value, ast.Name):
+                    continue
+                if func.value.id not in lhs_names:
+                    continue
+
+                # Rough "later" check using line numbers when available
+                call_ln = getattr(call, "lineno", None)
+                if isinstance(assign_line, int) and isinstance(call_ln, int) and call_ln >= assign_line:
+                    return False
+
+            return True
+        except Exception:
+            # If anything goes wrong, be conservative and allow the mutation.
+            return True
+
+    def _collect_annotation_nodes(self, tree: ast.AST) -> None:
+        """Collect all nodes that appear inside type annotation subtrees."""
+        self._annotation_nodes = set()
+
+        def mark_subtree(root: Optional[ast.AST]) -> None:
+            if root is None:
+                return
+            for n in ast.walk(root):
+                self._annotation_nodes.add(id(n))
+
+        for node in ast.walk(tree):
+            # Variable annotations: x: Dict[str, float] = ...
+            if isinstance(node, ast.AnnAssign):
+                mark_subtree(node.annotation)
+
+            # Function annotations: def f(x: T) -> R
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                mark_subtree(node.returns)
+                for a in node.args.posonlyargs:
+                    mark_subtree(getattr(a, "annotation", None))
+                for a in node.args.args:
+                    mark_subtree(getattr(a, "annotation", None))
+                for a in node.args.kwonlyargs:
+                    mark_subtree(getattr(a, "annotation", None))
+                if node.args.vararg is not None:
+                    mark_subtree(getattr(node.args.vararg, "annotation", None))
+                if node.args.kwarg is not None:
+                    mark_subtree(getattr(node.args.kwarg, "annotation", None))
+
+    def _is_in_annotation(self, node: ast.AST) -> bool:
+        """Return True if the node is part of an annotation subtree."""
+        return id(node) in self._annotation_nodes
+
+    # -------------------------
+    # API: can_apply / apply
+    # -------------------------
     def can_apply(self, tree: ast.AST) -> bool:
-        """Check whether there are data structures that can be mutated."""
+        """Collect candidate container literal nodes with usable line info."""
+        self._collect_annotation_nodes(tree)
+
         self.target_nodes = []
         for node in ast.walk(tree):
             if isinstance(node, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
-                self.target_nodes.append(node)
+                # Skip anything inside type annotations (prevents invalid typing mutants).
+                if self._is_in_annotation(node):
+                    continue
+
+                # Keep only nodes with a discoverable lineno (helps explain + coverage scoring).
+                if self._any_lineno(node) is not None:
+                    self.target_nodes.append(node)
+
         return len(self.target_nodes) > 0
-    
-    def apply(self, tree: ast.AST, ctx: MutationContext) -> bool:
-        """Mutate data structure types."""
+
+    def apply(self, tree: ast.AST, ctx: "MutationContext") -> bool:
+        """Apply a data structure mutation."""
         if not self.can_apply(tree):
             return False
-        
+
         target_node = ctx.random.choice(self.target_nodes)
         old_type = type(target_node).__name__
-        
-        # Find parent to replace
-        parent_node = None
-        parent_field = None
-        parent_index = None
-        
-        for parent in ast.walk(tree):
-            for field, value in ast.iter_fields(parent):
-                if value is target_node:
-                    parent_node = parent
-                    parent_field = field
-                    break
-                elif isinstance(value, list):
-                    for i, item in enumerate(value):
-                        if item is target_node:
-                            parent_node = parent
-                            parent_field = field
-                            parent_index = i
-                            break
-        
+        node_line = self._any_lineno(target_node)  # Always derive line from the old node.
+
+        parent_node, parent_field, parent_index = self._find_parent_ref(tree, target_node)
         if parent_node is None:
             return False
-        
-        new_node = None
-        new_type = None
-        
+
+        new_node: Optional[ast.AST] = None
+        new_type: Optional[str] = None
+
+        # ---- List -> Tuple (guarded) ----
         if isinstance(target_node, ast.List):
-            # List -> Tuple; type guard: if the list is assigned to a variable and later there are calls to mutable list methods (append/extend/insert/pop/remove/clear/sort), skip to avoid incompatibility
-            guard_methods = {'append', 'extend', 'insert', 'pop', 'remove', 'clear', 'sort'}
-            try:
-                if isinstance(parent_node, ast.Assign) and getattr(parent_node, 'value', None) is target_node:
-                    lhs_names = set()
-                    for t in getattr(parent_node, 'targets', []) or []:
-                        for sub in ast.walk(t):
-                            if isinstance(sub, ast.Name):
-                                lhs_names.add(sub.id)
-                    assign_line = getattr(parent_node, 'lineno', None)
-                    for call in ast.walk(tree):
-                        if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute):
-                            if getattr(call.func, 'attr', None) in guard_methods and isinstance(call.func.value, ast.Name):
-                                if call.func.value.id in lhs_names:
-                                    # Rough line-based heuristic to detect "later usage"; does not guarantee inter-scope semantics, but filters common incompatibilities
-                                    if assign_line is None or (hasattr(call, 'lineno') and isinstance(call.lineno, int) and call.lineno >= assign_line):
-                                        return False
-            except Exception:
-                pass
+            if not self._list_to_tuple_guard(tree, parent_node, target_node):
+                return False
             new_node = ast.Tuple(elts=target_node.elts, ctx=target_node.ctx)
             new_type = "Tuple"
+
+        # ---- Tuple -> List ----
         elif isinstance(target_node, ast.Tuple):
-            # Tuple -> List
             new_node = ast.List(elts=target_node.elts, ctx=target_node.ctx)
             new_type = "List"
+
+        # ---- Set -> List ----
         elif isinstance(target_node, ast.Set):
-            # Set -> List
             new_node = ast.List(elts=target_node.elts, ctx=ast.Load())
             new_type = "List"
+
+        # ---- Dict: swap keys/values ----
         elif isinstance(target_node, ast.Dict):
-            # Swap dict keys and values (when possible)
             if len(target_node.keys) == len(target_node.values) and len(target_node.keys) > 0:
-                # Swap key/value
                 target_node.keys, target_node.values = target_node.values, target_node.keys
-                
-                node_line = getattr(target_node, 'lineno', None)
+
                 ctx.record_mutation(
                     self.name,
-                    f"Line {node_line or 'unknown'}: Swapped dict keys and values",
-                    node_line
+                    f"Line {node_line or 'unknown'}: swap dictionary keys and values",
+                    node_line,
                 )
                 return True
-        
-        if new_node is not None:
-            # Replace the node
-            if parent_index is not None:
-                getattr(parent_node, parent_field)[parent_index] = new_node
-            else:
-                setattr(parent_node, parent_field, new_node)
-            
-            node_line = getattr(target_node, 'lineno', None)
-            ctx.record_mutation(
-                self.name,
-                f"Line {node_line or 'unknown'}: Converted data structure {old_type} -> {new_type}",
-                node_line
-            )
+            return False
+
+        if new_node is None:
+            return False
+
+        # Preserve location info so downstream tools keep line mapping.
+        ast.copy_location(new_node, target_node)
+        ast.fix_missing_locations(new_node)
+
+        self._replace_child(parent_node, parent_field, parent_index, new_node)
+
+        ctx.record_mutation(
+            self.name,
+            f"Line {node_line or 'unknown'}: change data structure {old_type} -> {new_type}",
+            node_line,
+        )
         return True
 
-
 class CodeValidator:
-    """Code validity validator."""
-    
+    """CodeValidator"""
+
     @staticmethod
     def validate_syntax(code: str) -> Tuple[bool, Optional[str]]:
-        """Validate syntax.
-        
+        """Check code syntax.
+
         Returns:
             Tuple[bool, Optional[str]]: (is_valid, error_message)
         """
@@ -1288,16 +1931,16 @@ class CodeValidator:
             ast.parse(code)
             return True, None
         except SyntaxError as e:
-            return False, f"Syntax error: {e}"
+            return False, f"syntax error: {e}"
         except Exception as e:
-            return False, f"Parsing error: {e}"
-    
+            return False, f"validation error: {e}"
+
     @staticmethod
     def validate_semantics(code: str) -> Tuple[bool, List[str]]:
-        """Validate semantics.
-        
+        """Check code semantics.
+
         Returns:
-            Tuple[bool, List[str]]: (is_valid, error_list)
+            Tuple[bool, List[str]]: (is_valid, error_messages)
         """
         try:
             tree = ast.parse(code)
@@ -1305,16 +1948,16 @@ class CodeValidator:
             errors = validator.validate(tree)
             return len(errors) == 0, errors
         except Exception as e:
-            return False, [f"Semantic validation failed: {e}"]
-    
+            return False, [f"semantic validation error: {e}"]
+
     @staticmethod
     def validate_execution(code: str, timeout: int = 5) -> Tuple[bool, Optional[str]]:
-        """Validate execution in a restricted environment.
-        
+        """Validate whether code can execute in a restricted environment.
+
         Args:
-            code: Code string
-            timeout: Timeout in seconds
-            
+            code: Source code string.
+            timeout: Timeout seconds (currently unused in this implementation).
+
         Returns:
             Tuple[bool, Optional[str]]: (is_executable, error_message)
         """
@@ -1336,49 +1979,50 @@ class CodeValidator:
                     'dict': dict,
                     'tuple': tuple,
                     'set': set,
+                    # If you need to support imports, you can add: '__import__': __import__
                 }
             }
-            
-            # Capture output
+
+            # Capture outputs
             old_stdout = sys.stdout
             old_stderr = sys.stderr
-            
+
             try:
                 sys.stdout = io.StringIO()
                 sys.stderr = io.StringIO()
-                
+
                 # Compile and execute code
                 compiled_code = compile(code, '<string>', 'exec')
                 exec(compiled_code, restricted_globals)
-                
+
                 return True, None
-                
+
             finally:
                 sys.stdout = old_stdout
                 sys.stderr = old_stderr
-                
+
         except NameError as e:
-            return False, f"Undefined variable or function: {e}"
+            return False, f"undefined variable or function: {e}"
         except TypeError as e:
-            return False, f"Type error: {e}"
+            return False, f"type error: {e}"
         except Exception as e:
-            return False, f"Execution error: {e}"
+            return False, f"execution error: {e}"
 
 
 class SemanticValidator(ast.NodeVisitor):
     """Semantic validator."""
-    
+
     def __init__(self):
-        self.errors = []
-        self.defined_vars = set()
-        self.defined_funcs = set()
-        self.used_vars = set()
-        self.used_funcs = set()
-        self.scope_stack = [set()]  # Scope stack
-        self.current_function = None  # Current function name
-    
+        self.errors: List[str] = []
+        self.defined_vars: Set[str] = set()
+        self.defined_funcs: Set[str] = set()
+        self.used_vars: Set[str] = set()
+        self.used_funcs: Set[str] = set()
+        self.scope_stack: List[Set[str]] = [set()]  # Scope stack
+        self.current_function: Optional[str] = None  # Current function name
+
     def validate(self, tree: ast.AST) -> List[str]:
-        """Validate the AST tree."""
+        """Validate an AST tree."""
         self.errors = []
         self.defined_vars = set()
         self.defined_funcs = set()
@@ -1386,104 +2030,127 @@ class SemanticValidator(ast.NodeVisitor):
         self.used_funcs = set()
         self.scope_stack = [set()]
         self.current_function = None
-        
-        # First pass: collect all function and class definitions
+
+        # First pass: collect all function/class definitions
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef):
                 self.defined_funcs.add(node.name)
             elif isinstance(node, ast.ClassDef):
-                # Class names can also appear as constructor calls
+                # A class name can also be called like a constructor
                 self.defined_funcs.add(node.name)
-        
-        # Second pass: check variable and function usage
+
+        # Second pass: check variable/function uses (triggers visit_*)
         self.visit(tree)
-        
-        # Builtins - full Python builtins list
+
+        # Builtins and constants - build a full list of Python builtins
         import builtins as python_builtins
         builtin_functions = {
-            name for name in dir(python_builtins) 
+            name for name in dir(python_builtins)
             if not name.startswith('_') and callable(getattr(python_builtins, name, None))
         }
-        
+
         # Common builtin constants
         builtin_constants = {
             'True', 'False', 'None', 'Ellipsis', 'NotImplemented'
         }
-        
-        # Merge all builtin identifiers (including Python runtime implicit globals)
+
+        # Merge all builtin identifiers (plus implicit runtime globals whitelist)
         builtins = (builtin_functions | builtin_constants | DEFAULT_PY_GLOBALS)
-        
-        # Check undefined variables (exclude function parameters and locals)
+
+        # Check undefined variables (excluding parameters and locals)
         all_defined_vars = self.defined_vars.copy()
-        # Merge variables from all scopes
+        # Merge all variables from all scopes
         for scope in self.scope_stack:
             all_defined_vars.update(scope)
-        
+
         undefined_vars = self.used_vars - all_defined_vars - builtins
         for var in undefined_vars:
-            # Check if a function name is mistakenly treated as a variable
+            # Avoid treating function names as variables
             if var not in self.defined_funcs:
-                # If the variable starts with "mutated_", it may be a renamed variable.
-                # Check for existence of the original variable name.
+                # If it has "mutated_" prefix, it may be a renamed variable
+                # Check if its original name exists
                 if var.startswith('mutated_') and '_' in var:
-                    # Extract original name (format: mutated_originalname_xxxx)
+                    # Extract original variable name (format: mutated_originalname_xxxx)
                     parts = var.split('_')
                     if len(parts) >= 3:
                         original_name = parts[1]
-                        # If original name exists, treat the renamed variable as valid
+                        # If original exists, consider it valid
                         if original_name in all_defined_vars or original_name in builtins:
                             continue
-                self.errors.append(f"Undefined variable: {var}")
-        
+                self.errors.append(f"undefined variable: {var}")
+
         # Check undefined functions
         undefined_funcs = self.used_funcs - self.defined_funcs - builtins
         for func in undefined_funcs:
-            # If the function starts with "mutated_", it may be a renamed function
+            # If it has "mutated_" prefix, it may be a renamed function
             if func.startswith('mutated_') and '_' in func:
-                # Extract original name (format: mutated_originalname_xxxx)
+                # Extract original function name (format: mutated_originalname_xxxx)
                 parts = func.split('_')
                 if len(parts) >= 3:
                     original_name = parts[1]
-                    # If original function exists, treat as valid
+                    # If original exists, consider it valid
                     if original_name in self.defined_funcs or original_name in builtins:
                         continue
-            self.errors.append(f"Undefined function: {func}")
-        
+            self.errors.append(f"undefined function: {func}")
+
         return self.errors
-    
+
+    # ======================
+    # Scope-related visitors
+    # ======================
     def visit_FunctionDef(self, node):
-        """Visit function definition."""
+        """Visit a function definition."""
         old_function = self.current_function
         self.current_function = node.name
-        
+
         # Enter a new scope
         self.scope_stack.append(set())
-        
-        # Add parameters to current scope and global defined variables
+
+        # Add parameters to the current scope and to global defined-vars
         for arg in node.args.args:
             self.scope_stack[-1].add(arg.arg)
-            self.defined_vars.add(arg.arg)  # Parameters count as defined variables
-        
+            self.defined_vars.add(arg.arg)  # Parameters also count as defined variables
+
         # Visit function body
         self.generic_visit(node)
-        
+
         # Exit scope
         self.scope_stack.pop()
         self.current_function = old_function
-    
+
     def visit_ClassDef(self, node):
-        """Visit class definition."""
+        """Visit a class definition."""
         # Enter a new scope
         self.scope_stack.append(set())
-        
+
         # Visit class body
         self.generic_visit(node)
-        
+
         # Exit scope
         self.scope_stack.pop()
-    
+
+    def visit_Import(self, node: ast.Import):
+        """Visit an import statement: import inspect / import inspect as ins."""
+        for alias in node.names:
+            # name = 'inspect' or 'inspect as ins'
+            name = alias.asname or alias.name.split('.')[0]
+            self.defined_vars.add(name)
+            if self.scope_stack:
+                self.scope_stack[-1].add(name)
+        # Continue traversing children (usually none, but keep it consistent)
+        self.generic_visit(node)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom):
+        """Visit a from-import statement: from inspect import signature as sig."""
+        for alias in node.names:
+            name = alias.asname or alias.name
+            self.defined_vars.add(name)
+            if self.scope_stack:
+                self.scope_stack[-1].add(name)
+        self.generic_visit(node)
+
     def visit_Name(self, node):
-        """Visit variable name."""
+        """Visit a name node."""
         if isinstance(node.ctx, ast.Store):
             # Variable assignment
             self.defined_vars.add(node.id)
@@ -1491,20 +2158,20 @@ class SemanticValidator(ast.NodeVisitor):
             if self.scope_stack:
                 self.scope_stack[-1].add(node.id)
         elif isinstance(node.ctx, ast.Load):
-            # Variable usage — but function names in calls will be handled in visit_Call
+            # Variable usage - but exclude function names used in calls
+            # Record here first; visit_Call will reclassify function names
             self.used_vars.add(node.id)
-    
+
     def visit_Call(self, node):
-        """Visit function call."""
+        """Visit a function call."""
         if isinstance(node.func, ast.Name):
-            # Function call: remove function name from used_vars
+            # This is a function call; remove it from used_vars and add to used_funcs
             func_name = node.func.id
             self.used_funcs.add(func_name)
-            # Remove from variable usage (it is not a variable)
             if func_name in self.used_vars:
                 self.used_vars.discard(func_name)
-        
-        # Continue visiting arguments
+
+        # Visit arguments
         for arg in node.args:
             self.visit(arg)
         for keyword in node.keywords:
@@ -1512,8 +2179,10 @@ class SemanticValidator(ast.NodeVisitor):
 
 
 class CoverageGuidedStrategy:
-    """Coverage-guided mutation strategy (based on line numbers).
-    Use executed_lines (a set) to prioritize nodes/functions located on executed lines.
+    """Coverage-guided mutation strategy (line-based).
+
+    Uses executed_lines (a set) to prioritize operators whose target nodes/functions
+    intersect with covered lines.
     """
 
     def __init__(self, coverage_data: Optional[Dict] = None):
@@ -1537,14 +2206,15 @@ class CoverageGuidedStrategy:
         return False
 
     def prioritize_operators(self, operators: List[MutationOperator], tree: ast.AST) -> List[MutationOperator]:
-        """Prioritize mutation operators using coverage information. Prefer operators whose target nodes/functions intersect executed_lines."""
+        """Sort mutation operators by coverage affinity."""
         operator_scores: List[Tuple[MutationOperator, float]] = []
         for op in operators:
             if not op.can_apply(tree):
                 continue
+
             score = float(op.weight)
 
-            # For operators with target_nodes: count targets located on executed lines
+            # For operators with target_nodes: count covered targets
             if hasattr(op, 'target_nodes') and isinstance(getattr(op, 'target_nodes'), list):
                 covered_targets = 0
                 for n in getattr(op, 'target_nodes'):
@@ -1556,7 +2226,7 @@ class CoverageGuidedStrategy:
                 if covered_targets > 0:
                     score *= (1.0 + covered_targets * 0.5)
 
-            # For VariableRenameMutator: boost if candidate function bodies have coverage
+            # For VariableRenameMutator / ParamRenameMutator: boost if candidate function bodies have coverage
             from_types = (VariableRenameMutator, ParamRenameMutator)
             if isinstance(op, from_types):
                 try:
@@ -1576,8 +2246,11 @@ class CoverageGuidedStrategy:
 
 
 class DependencyGuidedStrategy:
-    """Dependency-guided mutation strategy (prefer operators that match user-defined dependencies).
-    Users pass a dependency list via CLI/API (function/variable/attribute names, etc.). When a match exists, only those operators are selected for the step; otherwise fallback to the original strategy.
+    """Dependency-guided mutation strategy.
+
+    The user provides a list of dependency identifiers (function/variable/attribute names).
+    If any operators match these dependencies, restrict each mutation step to those operators;
+    otherwise, fall back to the original operator set.
     """
 
     def __init__(self, dependencies: Optional[List[str]] = None):
@@ -1601,20 +2274,22 @@ class DependencyGuidedStrategy:
             return False
 
     def _operator_has_dep_affinity(self, op: MutationOperator, tree: ast.AST) -> bool:
-        # Ensure can_apply to populate target_nodes/candidates
+        # Ensure can_apply has been called to populate target_nodes/candidates
         if hasattr(op, 'can_apply') and not op.can_apply(tree):
             return False
-        # Operators with target_nodes
+
+        # For operators with target_nodes
         if hasattr(op, 'target_nodes') and isinstance(getattr(op, 'target_nodes'), list):
             for n in getattr(op, 'target_nodes'):
                 if MutationOperator.match_dependencies(n, self.dependencies):
                     return True
-                # Dependency hit enhancement: parent Assign left-value affinity (for data structure literals only)
+
+                # Dependency-hit enhancement: affinity to Assign LHS for data-structure literal mutations
                 if isinstance(op, DataStructureMutator):
                     try:
                         for parent in ast.walk(tree):
                             if isinstance(parent, ast.Assign) and getattr(parent, 'value', None) is n:
-                                # Collect left-hand-side names (support unpacking/multiple targets)
+                                # Collect LHS identifiers (supports unpacking/multi-target)
                                 lhs_ids: Set[str] = set()
                                 for t in getattr(parent, 'targets', []) or []:
                                     for sub in ast.walk(t):
@@ -1624,7 +2299,8 @@ class DependencyGuidedStrategy:
                                     return True
                     except Exception:
                         pass
-        # Generic: operators with candidates (candidates may be nodes or node tuples)
+
+        # Generic handling for operators with candidates (node or node-tuples)
         if hasattr(op, 'candidates') and isinstance(getattr(op, 'candidates'), list):
             try:
                 for c in getattr(op, 'candidates'):
@@ -1640,7 +2316,8 @@ class DependencyGuidedStrategy:
                             return True
             except Exception:
                 pass
-        # VariableRenameMutator candidates (function name/variable name)
+
+        # VariableRenameMutator affinity (function name / variable name)
         if isinstance(op, VariableRenameMutator):
             try:
                 for fn, name in op.candidates:
@@ -1651,7 +2328,8 @@ class DependencyGuidedStrategy:
                         return True
             except Exception:
                 pass
-        # ParamRenameMutator candidates (function name/parameter name)
+
+        # ParamRenameMutator affinity (function name / parameter name)
         if isinstance(op, ParamRenameMutator):
             try:
                 for fn, name in op.candidates:
@@ -1662,11 +2340,13 @@ class DependencyGuidedStrategy:
                         return True
             except Exception:
                 pass
+
         return False
 
     def prioritize_operators(self, operators: List[MutationOperator], tree: ast.AST) -> List[MutationOperator]:
         if not self.dependencies:
             return operators
+
         dep_ops: List[MutationOperator] = []
         for op in operators:
             try:
@@ -1674,57 +2354,61 @@ class DependencyGuidedStrategy:
                     dep_ops.append(op)
             except Exception:
                 continue
-        # When dependency hits exist, return only those operators to implement "try dependency-first mutations"
+
+        # If any dependency-hitting operators exist, restrict to them for this step
         return dep_ops if dep_ops else operators
 
 
 class SemanticAwareStrategy:
     """Semantic-aware mutation strategy."""
-    
+
     def __init__(self):
         self.semantic_analyzer = SemanticAnalyzer()
-    
-    def select_meaningful_mutations(self, operators: List[MutationOperator], tree: ast.AST, 
-                                  ctx: MutationContext) -> List[MutationOperator]:
-        """Select mutations that are semantically meaningful."""
-        # Analyze code semantics
+
+    def select_meaningful_mutations(
+        self,
+        operators: List[MutationOperator],
+        tree: ast.AST,
+        ctx: MutationContext
+    ) -> List[MutationOperator]:
+        """Select semantically meaningful mutation operators."""
         semantic_info = self.semantic_analyzer.analyze(tree)
-        
+
         meaningful_ops = []
         for op in operators:
             if op.can_apply(tree):
                 meaningfulness = self._assess_meaningfulness(op, semantic_info, tree)
-                if meaningfulness > 0.3:  # threshold
+                if meaningfulness > 0.3:  # Threshold
                     meaningful_ops.append(op)
-        
+
         return meaningful_ops
-    
+
     def _assess_meaningfulness(self, operator: MutationOperator, semantic_info: Dict, tree: ast.AST) -> float:
         """Assess semantic meaningfulness of a mutation."""
         base_score = 0.5
-        
+
         # Adjust score based on operator type and code features
         if isinstance(operator, ArithmeticOperatorMutator):
-            # If numeric computations exist, arithmetic mutations are more meaningful
+            # Arithmetic mutations are more meaningful if code contains arithmetic computations
             if semantic_info.get('has_arithmetic', False):
                 base_score += 0.3
-        
+
         elif isinstance(operator, BooleanConditionFlipMutator):
-            # If conditional statements exist, condition flips are more meaningful
+            # Condition flips are more meaningful if code contains conditionals
             if semantic_info.get('has_conditionals', False):
                 base_score += 0.4
-        
+
         elif isinstance(operator, LoopBoundaryMutator):
-            # If loops exist, boundary mutations are more meaningful
+            # Boundary mutations are more meaningful if code contains loops
             if semantic_info.get('has_loops', False):
                 base_score += 0.3
-        
+
         return min(1.0, base_score)
 
 
 class SemanticAnalyzer:
     """Semantic analyzer."""
-    
+
     def analyze(self, tree: ast.AST) -> Dict[str, Any]:
         """Analyze semantic features of code."""
         analyzer = SemanticVisitor()
@@ -1734,7 +2418,7 @@ class SemanticAnalyzer:
 
 class SemanticVisitor(ast.NodeVisitor):
     """Semantic visitor."""
-    
+
     def __init__(self):
         self.has_arithmetic = False
         self.has_conditionals = False
@@ -1742,46 +2426,46 @@ class SemanticVisitor(ast.NodeVisitor):
         self.has_functions = False
         self.has_classes = False
         self.complexity_score = 0
-    
+
     def visit_BinOp(self, node):
-        """Visit binary operations."""
+        """Visit a binary operation."""
         if isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
             self.has_arithmetic = True
             self.complexity_score += 1
         self.generic_visit(node)
-    
+
     def visit_If(self, node):
-        """Visit if statements."""
+        """Visit an if statement."""
         self.has_conditionals = True
         self.complexity_score += 2
         self.generic_visit(node)
-    
+
     def visit_For(self, node):
-        """Visit for-loops."""
+        """Visit a for loop."""
         self.has_loops = True
         self.complexity_score += 3
         self.generic_visit(node)
-    
+
     def visit_While(self, node):
-        """Visit while-loops."""
+        """Visit a while loop."""
         self.has_loops = True
         self.complexity_score += 3
         self.generic_visit(node)
-    
+
     def visit_FunctionDef(self, node):
-        """Visit function definitions."""
+        """Visit a function definition."""
         self.has_functions = True
         self.complexity_score += 2
         self.generic_visit(node)
-    
+
     def visit_ClassDef(self, node):
-        """Visit class definitions."""
+        """Visit a class definition."""
         self.has_classes = True
         self.complexity_score += 4
         self.generic_visit(node)
-    
+
     def get_analysis_result(self) -> Dict[str, Any]:
-        """Get analysis result."""
+        """Return the analysis result."""
         return {
             'has_arithmetic': self.has_arithmetic,
             'has_conditionals': self.has_conditionals,
@@ -1790,13 +2474,141 @@ class SemanticVisitor(ast.NodeVisitor):
             'has_classes': self.has_classes,
             'complexity_score': self.complexity_score
         }
-        
+
         return False
 
 
+class NumberSignFlipMutator(MutationOperator):
+    """
+    Numeric sign-flip mutation operator.
+
+    - Target: int / float constants (excluding bool)
+    - Behavior: v -> -v
+      Examples:
+        42      -> -42
+        -3.5    -> -(-3.5) == 3.5
+
+    - Dependency/Coverage prioritization:
+        1. If ctx.priority_dependencies is provided:
+           prefer constants that match dependencies (either the constant itself or its parent node).
+        2. If ctx.coverage_info is provided:
+           prefer constants on covered lines.
+    """
+
+    def __init__(self):
+        # You can also add weight: super().__init__("NumberSignFlipMutator", weight=1.1)
+        super().__init__("NumberSignFlipMutator")
+        # Each candidate is (const_node, parent_node)
+        self.candidates: List[Tuple[ast.Constant, Optional[ast.AST]]] = []
+        self._parent_map: dict[int, ast.AST] = {}
+
+    # ---------- Internal helpers ----------
+
+    def _build_parent_map(self, tree: ast.AST) -> None:
+        """Build child -> parent map for later dependency matching."""
+        self._parent_map = {}
+
+        def visit(node: ast.AST):
+            for child in ast.iter_child_nodes(node):
+                self._parent_map[id(child)] = node
+                visit(child)
+
+        visit(tree)
+
+    def _get_parent(self, node: ast.AST) -> Optional[ast.AST]:
+        return self._parent_map.get(id(node))
+
+    def _is_numeric_constant(self, node: ast.AST) -> bool:
+        """Return True if node is a flippable numeric constant (int/float, but not bool)."""
+        if not isinstance(node, ast.Constant):
+            return False
+        val = node.value
+        # bool is a subclass of int, must exclude first
+        if isinstance(val, bool):
+            return False
+        return isinstance(val, (int, float))
+
+    # ---------- MutationOperator API ----------
+
+    def can_apply(self, tree: ast.AST) -> bool:
+        """Collect all numeric constants that can be sign-flipped and record their parents."""
+        self.candidates = []
+        self._build_parent_map(tree)
+
+        for node in ast.walk(tree):
+            if not self._is_numeric_constant(node):
+                continue
+            if MutationOperator.should_skip_node(node):
+                continue
+            parent = self._get_parent(node)
+            self.candidates.append((node, parent))
+
+        return len(self.candidates) > 0
+
+    def apply(self, tree: ast.AST, ctx: MutationContext) -> bool:
+        """Pick a candidate by dependency/coverage priority and flip its sign."""
+        if not self.can_apply(tree):
+            return False
+
+        deps: Set[str] = set(getattr(ctx, "priority_dependencies", set()) or set())
+        coverage_lines: Set[int] = set(getattr(ctx, "coverage_info", set()) or set())
+
+        cands: List[Tuple[ast.Constant, Optional[ast.AST]]] = self.candidates
+
+        # 1) Dependency priority: match either the constant node or its parent
+        if deps:
+            dep_pref: List[Tuple[ast.Constant, Optional[ast.AST]]] = []
+            for const_node, parent in cands:
+                if MutationOperator.match_dependencies(const_node, deps):
+                    dep_pref.append((const_node, parent))
+                    continue
+                if parent is not None and MutationOperator.match_dependencies(parent, deps):
+                    dep_pref.append((const_node, parent))
+            if dep_pref:
+                cands = dep_pref
+
+        # 2) Coverage priority: prefer constants with lineno in coverage_lines
+        if coverage_lines:
+            covered: List[Tuple[ast.Constant, Optional[ast.AST]]] = []
+            for const_node, parent in cands:
+                ln = getattr(const_node, "lineno", None)
+                if isinstance(ln, int) and ln in coverage_lines:
+                    covered.append((const_node, parent))
+            if covered:
+                cands = covered
+
+        if not cands:
+            return False
+
+        const_node, parent = ctx.random.choice(cands)
+        old_val = const_node.value
+
+        try:
+            new_val = -old_val
+        except Exception:
+            return False
+
+        const_node.value = new_val
+        lineno = getattr(const_node, "lineno", None)
+
+        # Try to include some context for easier debugging
+        try:
+            snippet = ast.unparse(parent or const_node)
+        except Exception:
+            snippet = ""
+
+        ctx.record_mutation(
+            self.name,
+            f"Line {lineno or 'unknown'}: Numeric constant sign inversion {old_val} -> {new_val}"
+            + (f" in `{snippet}`" if snippet else ""),
+            lineno,
+        )
+        return True
+
+
 class ComparisonOperatorMutator(MutationOperator):
-    """Comparison operator replacement mutator."""
-    
+    """Comparison operator replacement mutation operator."""
+
     OPERATOR_MAP = {
         ast.Eq: [ast.NotEq, ast.Lt, ast.Gt],
         ast.NotEq: [ast.Eq, ast.Lt, ast.Gt],
@@ -1805,208 +2617,241 @@ class ComparisonOperatorMutator(MutationOperator):
         ast.LtE: [ast.GtE, ast.Lt, ast.Gt],
         ast.GtE: [ast.LtE, ast.Lt, ast.Gt],
     }
-    
+
     def __init__(self):
         super().__init__("ComparisonOperatorMutator")
         self.target_nodes = []
-    
+
     def can_apply(self, tree: ast.AST) -> bool:
-        """Check whether comparison operators exist that can be mutated."""
+        """Check if there are comparable operators to mutate (skip entrypoint sentinels, etc.)."""
         self.target_nodes = []
         for node in ast.walk(tree):
             if isinstance(node, ast.Compare):
+                # Skip entrypoint sentinels / protected nodes, e.g., if __name__ == "__main__":
+                try:
+                    if MutationOperator.should_skip_node(node):
+                        continue
+                except Exception:
+                    # Defensive: do not let exceptions break traversal
+                    pass
                 for op in node.ops:
                     if type(op) in self.OPERATOR_MAP:
                         self.target_nodes.append((node, op))
         return len(self.target_nodes) > 0
-    
+
     def apply(self, tree: ast.AST, ctx: MutationContext) -> bool:
-        """Replace a comparison operator."""
         if not self.can_apply(tree):
             return False
-        
-        # Randomly pick a target node
-        compare_node, old_op = ctx.random.choice(self.target_nodes)
+
+        # Filter again in case external state changes caused unsafe choices
+        eligible: list[tuple[ast.Compare, ast.cmpop]] = []
+        for compare_node, old_op in self.target_nodes:
+            try:
+                if MutationOperator.should_skip_node(compare_node):
+                    continue
+            except Exception:
+                # If an exception happens, treat it as eligible to avoid over-blocking
+                pass
+            eligible.append((compare_node, old_op))
+
+        if not eligible:
+            return False
+
+        # Randomly choose a target
+        compare_node, old_op = ctx.random.choice(eligible)
         old_op_type = type(old_op)
-        
-        # Randomly select a replacement operator
+
+        # Randomly choose a replacement operator
         new_op_class = ctx.random.choice(self.OPERATOR_MAP[old_op_type])
-        
-        # Replace operator
+
+        # Replace the operator in-place
         for i, op in enumerate(compare_node.ops):
             if op is old_op:
                 compare_node.ops[i] = new_op_class()
                 break
-        
+
         # Record mutation
         node_line = getattr(compare_node, 'lineno', None)
         ctx.record_mutation(
             self.name,
-            f"Line {node_line or 'unknown'}: Replaced comparison operator {old_op_type.__name__} -> {new_op_class.__name__}",
+            f"Line {node_line or 'unknown'}: Comparison operator replacement {old_op_type.__name__} -> {new_op_class.__name__}",
             node_line
         )
-        
         return True
 
 
 @dataclass
 class MutationGraph:
     """Mutation graph that manages mutation operators and performs random walks."""
-    
+
     operators: List[MutationOperator] = field(default_factory=list)
     coverage_strategy: Optional[CoverageGuidedStrategy] = field(default=None)
     semantic_strategy: Optional[SemanticAwareStrategy] = field(default=None)
     dependency_strategy: Optional[DependencyGuidedStrategy] = field(default=None)
     enable_validation: bool = field(default=True)
-    
+
     def add_operator(self, operator: MutationOperator):
         """Add a mutation operator."""
         self.operators.append(operator)
-    
+
     def get_applicable_operators(self, tree: ast.AST) -> List[MutationOperator]:
-        """Get applicable mutation operators."""
+        """Get all applicable mutation operators."""
         return [op for op in self.operators if op.can_apply(tree)]
-    
+
     def random_walk(self, tree: ast.AST, steps: int, ctx: MutationContext) -> ast.AST:
-        """Perform random-walk mutations.
-        
+        """Perform random-walk-based mutation.
+
         Args:
-            tree: Original AST
-            steps: Number of mutation steps
-            ctx: Mutation context
-            
+            tree: The original AST.
+            steps: Number of mutation steps.
+            ctx: Mutation context.
+
         Returns:
-            Mutated AST
+            The mutated AST.
         """
         mutated_tree = copy.deepcopy(tree)
         successful_mutations = 0
-        
+
         for step in range(steps):
             applicable_ops = self.get_applicable_operators(mutated_tree)
-            
+
             if not applicable_ops:
-                print(f"Step {step + 1}: No applicable mutation operators, early exit")
+                print(f"Step {step + 1}: No applicable mutation operators, terminating early")
                 break
-            
-            # Dependency-guided priority: when dependency hits exist, choose only from those operators
+
+            # Dependency-guided prioritization:
+            # If dependency-hitting operators exist, restrict selection to this subset
             if self.dependency_strategy:
-                applicable_ops = self.dependency_strategy.prioritize_operators(applicable_ops, mutated_tree)
-            
-            # Apply smart strategies
+                applicable_ops = self.dependency_strategy.prioritize_operators(
+                    applicable_ops, mutated_tree
+                )
+
+            # Apply coverage-guided mutation strategy
             if self.coverage_strategy:
-                applicable_ops = self.coverage_strategy.prioritize_operators(applicable_ops, mutated_tree)
-            
+                applicable_ops = self.coverage_strategy.prioritize_operators(
+                    applicable_ops, mutated_tree
+                )
+
+            # Apply semantic-aware mutation filtering
             if self.semantic_strategy:
-                applicable_ops = self.semantic_strategy.select_meaningful_mutations(applicable_ops, mutated_tree, ctx)
-            
+                applicable_ops = self.semantic_strategy.select_meaningful_mutations(
+                    applicable_ops, mutated_tree, ctx
+                )
+
             if not applicable_ops:
-                print(f"Step {step + 1}: No operators available after smart strategy filtering")
+                print(f"Step {step + 1}: No operators available after strategy filtering")
                 continue
-            
-            # Choose operator by weight
+
+            # Select a mutation operator based on weights
             weights = [op.weight for op in applicable_ops]
             selected_op = ctx.random.choices(applicable_ops, weights=weights)[0]
-            
-            # Backup before mutation
+
+            # Backup the AST before mutation
             backup_tree = copy.deepcopy(mutated_tree) if self.enable_validation else None
-            
-            # Apply mutation
+
+            # Apply the mutation
             success = selected_op.apply(mutated_tree, ctx)
-            
+
             if success and self.enable_validation:
-                # Validate mutated code
+                # Validate the mutated code
                 mutated_code = ast.unparse(mutated_tree)
                 is_valid, error_msg = self._validate_mutation(mutated_code)
-                
+
                 if not is_valid:
-                    print(f"Step {step + 1}: Mutation invalid ({error_msg}), rolling back")
-                    # Roll back
+                    print(f"Step {step + 1}: Invalid mutation ({error_msg}), rolling back")
+                    # Roll back to the state before mutation
                     mutated_tree = backup_tree
-                    # Remove invalid mutation record
+                    # Remove the invalid mutation record
                     if ctx.applied_mutations:
                         ctx.applied_mutations.pop()
                         ctx.mutation_count -= 1
                     continue
-            
+
             if success:
                 successful_mutations += 1
                 print(f"Step {step + 1}: Successfully applied {selected_op.name}")
             else:
-                print(f"Step {step + 1}: Mutation operator {selected_op.name} failed to apply")
-        
-        print(f"Mutation completed: successfully applied {successful_mutations}/{steps} mutations")
+                print(f"Step {step + 1}: Failed to apply mutation operator {selected_op.name}")
+
+        print(f"Mutation completed: {successful_mutations}/{steps} mutations successfully applied")
         return mutated_tree
-    
+
     def _validate_mutation(self, code: str) -> Tuple[bool, Optional[str]]:
-        """Validate the mutated code."""
+        """Validate mutated code."""
         # Syntax validation
         syntax_valid, syntax_error = CodeValidator.validate_syntax(code)
         if not syntax_valid:
-            return False, f"Syntax error: {syntax_error}"
-        
+            return False, f"syntax error: {syntax_error}"
+
         # Semantic validation
         semantic_valid, semantic_errors = CodeValidator.validate_semantics(code)
         if not semantic_valid:
-            return False, f"Semantic error: {'; '.join(semantic_errors[:3])}"  # show first 3 errors
-        
+            return False, f"semantic error: {'; '.join(semantic_errors[:3])}"  # show only first 3 errors
+
         return True, None
 
 
 def create_default_mutation_graph() -> MutationGraph:
-    """Create a default mutation graph."""
+    """Create the default mutation graph."""
     graph = MutationGraph()
-    
+
     # Add default mutation operators
     graph.add_operator(ArithmeticOperatorMutator())
     graph.add_operator(VariableRenameMutator())
     graph.add_operator(ParamRenameMutator())
     graph.add_operator(StatementDeletionMutator())
     graph.add_operator(ComparisonOperatorMutator())
-    
+
     # Add additional mutation operators
     graph.add_operator(BooleanConditionFlipMutator())
     graph.add_operator(LoopBoundaryMutator())
     graph.add_operator(FunctionCallParameterMutator())
     graph.add_operator(DataStructureMutator())
-    
+    graph.add_operator(NumberSignFlipMutator())
+
     return graph
 
 
-def mutate_code(source_code: str, steps: int = 3, seed: Optional[int] = None, 
-                custom_operators: Optional[List[MutationOperator]] = None,
-                validate: bool = False,
-                use_coverage_strategy: bool = False,
-                use_semantic_strategy: bool = False,
-                coverage_data: Optional[Dict] = None,
-                priority_dependencies: Optional[List[str]] = None) -> Tuple[str, List[Dict]]:
+def mutate_code(
+    source_code: str,
+    steps: int = 3,
+    seed: Optional[int] = None,
+    custom_operators: Optional[List[MutationOperator]] = None,
+    validate: bool = False,
+    use_coverage_strategy: bool = False,
+    use_semantic_strategy: bool = False,
+    coverage_data: Optional[Dict] = None,
+    priority_dependencies: Optional[List[str]] = None
+) -> Tuple[str, List[Dict]]:
     """Main API to mutate Python source code.
-    
+
     Args:
-        source_code: Source code string
-        steps: Number of mutation steps
-        seed: Random seed
-        custom_operators: List of custom mutation operators
-        validate: Enable code validity validation (default: False)
-        use_coverage_strategy: Use coverage-guided strategy
-        use_semantic_strategy: Use semantic-aware strategy
-        coverage_data: Coverage data
-        
+        source_code: Source code string.
+        steps: Number of mutation steps.
+        seed: Random seed.
+        custom_operators: Custom mutation operators.
+        validate: Whether to enable validation (default: False).
+        use_coverage_strategy: Whether to use coverage-guided strategy.
+        use_semantic_strategy: Whether to use semantic-aware strategy.
+        coverage_data: Coverage data.
+
     Returns:
-        Tuple[str, List[Dict]]: (mutated code, mutation records)
+        Tuple[str, List[Dict]]: (mutated_code, mutation_records)
     """
     try:
-        # Parse source code to AST
+        # Parse source code into an AST
         tree = ast.parse(source_code)
-        
+
         # Create mutation context
         ctx = MutationContext(seed)
-        # Inject coverage info into context for consumption by operators (e.g., VariableRenameMutator)
+
+        # Inject coverage info into context for operators to consume
         if coverage_data and isinstance(coverage_data, dict):
             lines = coverage_data.get('executed_lines')
             if isinstance(lines, (set, list)):
                 ctx.coverage_info = set(lines)
-        
-        # Inject dependency-guided set (case-insensitive)
+
+        # Inject dependency guidance set (case-insensitive)
         if priority_dependencies:
             try:
                 deps_norm = {str(d).strip().lower() for d in priority_dependencies if isinstance(d, str) and d.strip()}
@@ -2014,7 +2859,6 @@ def mutate_code(source_code: str, steps: int = 3, seed: Optional[int] = None,
             except Exception:
                 ctx.priority_dependencies = set()
 
-        
         # Create mutation graph
         if custom_operators:
             graph = MutationGraph(enable_validation=validate)
@@ -2023,93 +2867,51 @@ def mutate_code(source_code: str, steps: int = 3, seed: Optional[int] = None,
         else:
             graph = create_default_mutation_graph()
             graph.enable_validation = validate
-        
-        # Configure dependency-guided strategy (priority)
+
+        # Configure dependency-guided strategy (highest priority)
         if priority_dependencies:
             graph.dependency_strategy = DependencyGuidedStrategy(priority_dependencies)
-        
-        # Configure smart strategies
+
+        # Configure optional strategies
         if use_coverage_strategy:
             graph.coverage_strategy = CoverageGuidedStrategy(coverage_data)
-        
+
         if use_semantic_strategy:
             graph.semantic_strategy = SemanticAwareStrategy()
-        
-        # Perform mutation
+
+        # Run mutation
         mutated_tree = graph.random_walk(tree, steps, ctx)
-        
-        # Unparse AST back to code
+
+        # Convert AST back to source code
         mutated_code = ast.unparse(mutated_tree)
-        
+
         return mutated_code, ctx.applied_mutations
-        
+
     except SyntaxError as e:
-        raise ValueError(f"Source code syntax error: {e}")
+        raise ValueError(f"original code syntax error: {e}")
     except Exception as e:
-        raise RuntimeError(f"Error occurred during mutation: {e}")
+        raise RuntimeError(f"error during mutation: {e}")
 
 
-def mutate_code_with_validation(source_code: str, steps: int = 3, seed: Optional[int] = None,
-                               max_attempts: int = 10) -> Tuple[str, List[Dict], Dict[str, Any]]:
-    """Code mutation with validity validation.
-    
+def smart_mutate_code(
+    source_code: str,
+    steps: int = 3,
+    seed: Optional[int] = None,
+    validate: bool = False,
+    coverage_data: Optional[Dict] = None,
+    priority_dependencies: Optional[List[str]] = None
+) -> Tuple[str, List[Dict]]:
+    """Smart mutation: combines coverage-guided and semantic-aware strategies.
+
     Args:
-        source_code: Source code string
-        steps: Number of mutation steps
-        seed: Random seed
-        max_attempts: Maximum number of attempts
-        
-    Returns:
-        Tuple[str, List[Dict], Dict[str, Any]]: (mutated code, mutation records, validation stats)
-    """
-    validation_stats = {
-        'total_attempts': 0,
-        'successful_mutations': 0,
-        'syntax_errors': 0,
-        'semantic_errors': 0,
-        'execution_errors': 0
-    }
-    
-    for attempt in range(max_attempts):
-        validation_stats['total_attempts'] += 1
-        
-        try:
-            mutated_code, mutations = mutate_code(
-                source_code, steps=steps, seed=seed + attempt if seed else None,
-                validate=True
-            )
-            
-            # Additional execution validation
-            exec_valid, exec_error = CodeValidator.validate_execution(mutated_code)
-            if exec_valid:
-                validation_stats['successful_mutations'] = len(mutations)
-                return mutated_code, mutations, validation_stats
-            else:
-                validation_stats['execution_errors'] += 1
-                
-        except ValueError:
-            validation_stats['syntax_errors'] += 1
-        except RuntimeError:
-            validation_stats['semantic_errors'] += 1
-    
-    # If all attempts fail, return original code
-    return source_code, [], validation_stats
+        source_code: Source code string.
+        steps: Number of mutation steps.
+        seed: Random seed.
+        validate: Whether to enable validation (default: False).
+        coverage_data: Coverage data.
 
-
-def smart_mutate_code(source_code: str, steps: int = 3, seed: Optional[int] = None,
-                     validate: bool = False, coverage_data: Optional[Dict] = None,
-                     priority_dependencies: Optional[List[str]] = None) -> Tuple[str, List[Dict]]:
-    """Smart code mutation — combining coverage-guided and semantic-aware strategies.
-    
-    Args:
-        source_code: Source code string
-        steps: Number of mutation steps
-        seed: Random seed
-        validate: Enable code validity validation (default: False)
-        coverage_data: Coverage data
-        
     Returns:
-        Tuple[str, List[Dict]]: (mutated code, mutation records)
+        Tuple[str, List[Dict]]: (mutated_code, mutation_records)
     """
     return mutate_code(
         source_code=source_code,
@@ -2127,7 +2929,7 @@ def analyze_code_complexity(source_code: str) -> Dict[str, int]:
     """Analyze code complexity to guide mutation strategies."""
     try:
         tree = ast.parse(source_code)
-        
+
         stats = {
             'statements': 0,
             'functions': 0,
@@ -2137,9 +2939,9 @@ def analyze_code_complexity(source_code: str) -> Dict[str, int]:
             'loops': 0,
             'conditionals': 0
         }
-        
+
         variables = set()
-        
+
         for node in ast.walk(tree):
             if isinstance(node, (ast.Assign, ast.AugAssign, ast.Expr)):
                 stats['statements'] += 1
@@ -2155,11 +2957,10 @@ def analyze_code_complexity(source_code: str) -> Dict[str, int]:
                 stats['loops'] += 1
             elif isinstance(node, ast.If):
                 stats['conditionals'] += 1
-        
+
         stats['variables'] = len(variables)
-        
         return stats
-        
+
     except SyntaxError:
         return {}
 
@@ -2178,18 +2979,18 @@ def main():
     b = 3
     print(calculate(a, b))
 '''
-    
+
     print("Original code:")
     print(test_code)
-    print("\n" + "="*50 + "\n")
-    
-    # Perform mutation
+    print("\n" + "=" * 50 + "\n")
+
+    # Run mutations
     mutated_code, mutations = mutate_code(test_code, steps=3, seed=42)
-    
+
     print("Mutated code:")
     print(mutated_code)
-    print("\n" + "="*30 + "\n")
-    
+    print("\n" + "=" * 30 + "\n")
+
     print("Mutation records:")
     for mutation in mutations:
         print(f"Step {mutation['step'] + 1}: {mutation['operator']} - {mutation['node']}")
